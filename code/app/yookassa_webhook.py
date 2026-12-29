@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import STATE_ATTR, IikoCache
 from app.orders.paid import confirm_from_payment_id
 from app.yookassa import YooKassaError
 
@@ -36,6 +37,9 @@ async def receive_yookassa_webhook(
     if payment_id is None:
         return Response(status_code=200)
     settings: Settings = request.app.state.settings
+    cache = getattr(request.app.state, STATE_ATTR, None)
+    if not isinstance(cache, IikoCache):
+        cache = None
     try:
         await confirm_from_payment_id(
             session,
@@ -44,6 +48,7 @@ async def receive_yookassa_webhook(
             yookassa_client=request.app.state.yookassa_client,
             auth=request.app.state.auth,
             payment_id=payment_id,
+            cache=cache,
         )
     except YooKassaError:
         return Response(status_code=200)

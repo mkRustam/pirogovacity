@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from pydantic import ValidationError
 
 from app.config import Settings
+from app.iiko.cache import IikoCache, create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import iiko_error_handler
 from app.place import router
@@ -20,6 +21,9 @@ from app.place.hours import choose_interval
 from app.place.hours import is_open
 from app.place.hours import slots
 from app.place.schemas import DeliveryCheck
+from app.place.service import load_delivery
+from app.place.service import load_pickup_points
+from app.place.service import load_place
 from app.place.service import menu_price
 
 ORG = "15576554-4ecb-4a45-928a-31af7dc91b74"
@@ -203,6 +207,7 @@ class _Api:
         application.state.settings = self.settings
         application.state.http_client = None
         application.state.auth = self.auth
+        application.state.iiko_cache = create_iiko_cache()
         self.application = application
 
     async def request(self, method: str, path: str, json_body: dict | None = None) -> httpx.Response:
@@ -516,6 +521,7 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
         application.add_exception_handler(IikoError, iiko_error_handler)
         application.state.settings = _settings()
         application.state.auth = _Auth()
+        application.state.iiko_cache = create_iiko_cache()
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as iiko_client:
             application.state.http_client = iiko_client
             asgi = httpx.ASGITransport(app=application)
@@ -768,6 +774,126 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
             {"payment_types": [{"payment": "on_receipt"}, {"payment": "online"}]},
         )
         self.assertEqual(iiko.calls, [])
+
+
+def _organization_bodies(iiko: _Iiko) -> list[dict | None]:
+    return [
+        body
+        for body in _bodies(iiko, "/api/1/organizations")
+        if body == {"returnAdditionalInfo": True}
+    ]
+
+
+class CachePlaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_place_load_reuses_cached_organizations_and_restrictions(self) -> None:
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": _organization(),
+                "/api/1/delivery_restrictions": _restrictions(),
+            }
+        )
+        cache = IikoCache()
+        settings = _settings()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(iiko)) as client:
+            with patch("app.place.service.moscow_now", return_value=THURSDAY):
+                first = await load_place(client, "token-value", settings, cache)
+            closed = THURSDAY.replace(hour=23, minute=0)
+            with patch("app.place.service.moscow_now", return_value=closed):
+                second = await load_place(client, "token-value", settings, cache)
+
+        self.assertTrue(first.open)
+        self.assertFalse(second.open)
+        self.assertEqual(first.hours, second.hours)
+        self.assertEqual(len(first.slots), 26)
+        self.assertEqual(len(second.slots), 26)
+        self.assertEqual(_organization_bodies(iiko), [{"returnAdditionalInfo": True}])
+        self.assertEqual(
+            _bodies(iiko, "/api/1/delivery_restrictions"),
+            [{"organizationIds": [ORG]}],
+        )
+
+    async def test_repeated_pickup_load_reuses_cached_organizations(self) -> None:
+        iiko = _Iiko({"/api/1/organizations": _organization()})
+        cache = IikoCache()
+        settings = _settings()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(iiko)) as client:
+            first = await load_pickup_points(client, "token-value", settings, cache)
+            second = await load_pickup_points(client, "token-value", settings, cache)
+
+        self.assertEqual(first.points[0].id, ORG)
+        self.assertEqual(second.points[0].address, "Махачкала, ул. Пример, 1")
+        self.assertEqual(_organization_bodies(iiko), [{"returnAdditionalInfo": True}])
+
+    async def test_repeated_delivery_keeps_allowed_live(self) -> None:
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": _organization(),
+                "/api/1/delivery_restrictions": _restrictions(
+                    defaultDeliveryServiceProductId=None,
+                ),
+                "/api/1/delivery_restrictions/allowed": _allowed_ok(product=None),
+            }
+        )
+        cache = IikoCache()
+        settings = _settings()
+        check = DeliveryCheck(latitude=42.98, longitude=47.50)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(iiko)) as client:
+            first = await load_delivery(client, "token-value", settings, check, cache)
+            second = await load_delivery(client, "token-value", settings, check, cache)
+
+        self.assertTrue(first.in_zone)
+        self.assertTrue(second.in_zone)
+        self.assertEqual(_organization_bodies(iiko), [{"returnAdditionalInfo": True}])
+        self.assertEqual(
+            _bodies(iiko, "/api/1/delivery_restrictions"),
+            [{"organizationIds": [ORG]}],
+        )
+        self.assertEqual(len(_bodies(iiko, "/api/1/delivery_restrictions/allowed")), 2)
+
+    async def test_repeated_delivery_reuses_cached_menu_price(self) -> None:
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": _organization(),
+                "/api/1/delivery_restrictions": _restrictions(),
+                "/api/1/delivery_restrictions/allowed": _allowed_ok(),
+                **_menu(150, PRODUCT),
+            }
+        )
+        cache = IikoCache()
+        settings = _settings()
+        check = DeliveryCheck(latitude=42.98, longitude=47.50)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(iiko)) as client:
+            first = await load_delivery(client, "token-value", settings, check, cache)
+            second = await load_delivery(client, "token-value", settings, check, cache)
+
+        self.assertEqual(first.delivery_fee, 150.0)
+        self.assertEqual(second.delivery_fee, 150.0)
+        self.assertEqual(_organization_bodies(iiko), [{"returnAdditionalInfo": True}])
+        self.assertEqual(
+            _bodies(iiko, "/api/1/delivery_restrictions"),
+            [{"organizationIds": [ORG]}],
+        )
+        self.assertEqual(len(_bodies(iiko, "/api/1/delivery_restrictions/allowed")), 2)
+        self.assertEqual(len(_bodies(iiko, "/api/menu/v3/by_id")), 1)
+
+    async def test_missing_cache_keeps_live_iiko_calls(self) -> None:
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": _organization(),
+                "/api/1/delivery_restrictions": _restrictions(),
+            }
+        )
+        settings = _settings()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(iiko)) as client:
+            with patch("app.place.service.moscow_now", return_value=THURSDAY):
+                await load_place(client, "token-value", settings)
+                await load_place(client, "token-value", settings)
+
+        self.assertEqual(
+            _organization_bodies(iiko),
+            [{"returnAdditionalInfo": True}, {"returnAdditionalInfo": True}],
+        )
+        self.assertEqual(len(_bodies(iiko, "/api/1/delivery_restrictions")), 2)
 
 
 class ModuleTests(unittest.TestCase):

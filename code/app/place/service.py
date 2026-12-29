@@ -25,6 +25,10 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.iiko.cache import KEY_DELIVERY_RESTRICTIONS
+from app.iiko.cache import KEY_ORGANIZATIONS
+from app.iiko.cache import TTL_DICTIONARY_SECONDS
+from app.iiko.cache import IikoCache
 from app.iiko.catalog import _select_organization
 from app.iiko.catalog import fetch_all_menus
 from app.iiko.errors import IikoError
@@ -56,17 +60,18 @@ async def load_place(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
+    cache: IikoCache | None = None,
 ) -> PlaceView:
     """Name, address, open flag, hours, and slots of the selected organization."""
-    body = await post(client, token, settings, _ORGANIZATIONS, {"returnAdditionalInfo": True})
+    body = await _load_organizations(client, token, settings, cache)
     organization = _organization_record(body, token, settings)
     organization_id = _record_id(organization, body, token, settings)
-    restrictions = await post(
+    restrictions = await _load_restrictions(
         client,
         token,
         settings,
-        _RESTRICTIONS,
-        {"organizationIds": [organization_id]},
+        organization_id,
+        cache,
     )
     block = _restrictions_block(restrictions, organization_id, token, settings)
     moment = moscow_now()
@@ -109,13 +114,14 @@ async def load_pickup_points(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
+    cache: IikoCache | None = None,
 ) -> PickupPointsView:
     """Every iiko organization as a pickup point.
 
     The address is ``restaurantAddress``. Terminal group address is not used.
     The list is returned even when iiko has one organization.
     """
-    body = await post(client, token, settings, _ORGANIZATIONS, {"returnAdditionalInfo": True})
+    body = await _load_organizations(client, token, settings, cache)
     organizations = body.get("organizations")
     if organizations is None:
         organizations = []
@@ -156,19 +162,14 @@ async def load_delivery(
     token: str,
     settings: Settings,
     check: DeliveryCheck,
+    cache: IikoCache | None = None,
 ) -> DeliveryQuote:
     """Check courier delivery and the price of the delivery dish."""
-    body = await post(client, token, settings, _ORGANIZATIONS, {"returnAdditionalInfo": True})
+    body = await _load_organizations(client, token, settings, cache)
     organization = _organization_record(body, token, settings)
     organization_id = _record_id(organization, body, token, settings)
     restrictions, allowed = await asyncio.gather(
-        post(
-            client,
-            token,
-            settings,
-            _RESTRICTIONS,
-            {"organizationIds": [organization_id]},
-        ),
+        _load_restrictions(client, token, settings, organization_id, cache),
         post(
             client,
             token,
@@ -187,13 +188,62 @@ async def load_delivery(
             raise _invalid(_RESTRICTIONS, restrictions, token, settings) from None
     fee = None
     if product_id is not None:
-        menus = await fetch_all_menus(client, token, settings)
+        menus = await fetch_all_menus(client, token, settings, cache)
         fee = _first_menu_price(menus, product_id)
     return DeliveryQuote(
         in_zone=parsed.in_zone,
         reject_code=parsed.reject_code,
         duration_minutes=parsed.duration_minutes,
         delivery_fee=fee,
+    )
+
+
+async def _load_organizations(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Organization list. Cached when ``cache`` is set; otherwise a live iiko POST."""
+
+    async def loader() -> dict[str, Any]:
+        return await post(
+            client,
+            token,
+            settings,
+            _ORGANIZATIONS,
+            {"returnAdditionalInfo": True},
+        )
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, loader)
+
+
+async def _load_restrictions(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    organization_id: str,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Delivery restrictions. Cached when ``cache`` is set; otherwise a live iiko POST."""
+
+    async def loader() -> dict[str, Any]:
+        return await post(
+            client,
+            token,
+            settings,
+            _RESTRICTIONS,
+            {"organizationIds": [organization_id]},
+        )
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(
+        KEY_DELIVERY_RESTRICTIONS,
+        TTL_DICTIONARY_SECONDS,
+        loader,
     )
 
 

@@ -14,6 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.me.addresses import router
 from app.models import Address, User
 from app.place.schemas import DeliveryCheck, DeliveryQuote
@@ -94,6 +95,7 @@ class _Delivery:
         token: str,
         settings: Settings,
         check: DeliveryCheck,
+        cache: object = None,
     ) -> object:
         self.calls.append((client, token, settings, check))
         return self.result
@@ -248,6 +250,7 @@ class _Api:
             application.state.settings = self.settings
             application.state.http_client = self.http
             application.state.auth = self.iiko_auth
+            application.state.iiko_cache = create_iiko_cache()
             application.include_router(router)
             store = self.store
 

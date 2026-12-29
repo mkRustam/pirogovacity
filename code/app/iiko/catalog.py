@@ -15,12 +15,24 @@ Paths below are in the local iikoCloud OpenAPI snapshot
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 from app.config import Settings
+from app.iiko.cache import (
+    KEY_MENUS,
+    KEY_ORGANIZATIONS,
+    KEY_STOP_LIST,
+    KEY_TERMINAL_GROUPS,
+    TTL_DICTIONARY_SECONDS,
+    TTL_MENU_SECONDS,
+    TTL_STOP_LIST_SECONDS,
+    IikoCache,
+    menu_key,
+)
 from app.iiko.errors import IikoError
 from app.iiko.transport import correlation_id as _correlation_id
 from app.iiko.transport import post as _post
@@ -31,6 +43,7 @@ _MENUS_PATH = "/api/2/menu"
 _TERMINAL_GROUPS_PATH = "/api/1/terminal_groups"
 _MENU_BY_ID_PATH = "/api/menu/v3/by_id"
 _STOP_LISTS_PATH = "/api/1/stop_lists"
+_ORGANIZATIONS_BODY: dict[str, Any] = {"returnAdditionalInfo": True}
 
 # iiko external menu that the guest app treats as Market, not as a service tile.
 MARKET_MENU_ID = "104222"
@@ -410,23 +423,124 @@ def _menu_body(
     return body
 
 
-async def _load_menu_context(
+async def _cached(
+    cache: IikoCache | None,
+    key: str,
+    ttl: float,
+    loader: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Return a raw iiko payload, using ``cache`` when the caller passed one."""
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(key, ttl, loader)
+
+
+async def _load_organizations(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
-) -> tuple[str, list[ExternalMenu], str | None, str]:
-    """Organization, external menus, price category, and terminal group."""
-    organizations = await _post(client, token, settings, _ORGANIZATIONS_PATH, {})
-    organization_id = _select_organization(organizations, token, settings)
-    menus, terminal_groups = await asyncio.gather(
-        _post(client, token, settings, _MENUS_PATH, None),
-        _post(
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    return await _cached(
+        cache,
+        KEY_ORGANIZATIONS,
+        TTL_DICTIONARY_SECONDS,
+        lambda: _post(client, token, settings, _ORGANIZATIONS_PATH, _ORGANIZATIONS_BODY),
+    )
+
+
+async def _load_menus_list(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    return await _cached(
+        cache,
+        KEY_MENUS,
+        TTL_DICTIONARY_SECONDS,
+        lambda: _post(client, token, settings, _MENUS_PATH, None),
+    )
+
+
+async def _load_terminal_groups(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+    organization_id: str,
+) -> dict[str, Any]:
+    return await _cached(
+        cache,
+        KEY_TERMINAL_GROUPS,
+        TTL_DICTIONARY_SECONDS,
+        lambda: _post(
             client,
             token,
             settings,
             _TERMINAL_GROUPS_PATH,
             {"organizationIds": [organization_id]},
         ),
+    )
+
+
+async def _load_menu_payload(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+    menu_id: str,
+    organization_id: str,
+    price_category_id: str | None,
+) -> dict[str, Any]:
+    return await _cached(
+        cache,
+        menu_key(menu_id, organization_id, price_category_id),
+        TTL_MENU_SECONDS,
+        lambda: _post(
+            client,
+            token,
+            settings,
+            _MENU_BY_ID_PATH,
+            _menu_body(menu_id, organization_id, price_category_id),
+        ),
+    )
+
+
+async def _load_stop_list_payload(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+    organization_id: str,
+    terminal_group_id: str,
+) -> dict[str, Any]:
+    return await _cached(
+        cache,
+        KEY_STOP_LIST,
+        TTL_STOP_LIST_SECONDS,
+        lambda: _post(
+            client,
+            token,
+            settings,
+            _STOP_LISTS_PATH,
+            _stop_list_body(organization_id, terminal_group_id),
+        ),
+    )
+
+
+async def _load_menu_context(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None = None,
+) -> tuple[str, list[ExternalMenu], str | None, str]:
+    """Organization, external menus, price category, and terminal group."""
+    organizations = await _load_organizations(client, token, settings, cache)
+    organization_id = _select_organization(organizations, token, settings)
+    menus, terminal_groups = await asyncio.gather(
+        _load_menus_list(client, token, settings, cache),
+        _load_terminal_groups(client, token, settings, cache, organization_id),
     )
     listed = _read_external_menus(menus, token, settings)
     terminal_group_id = _select_terminal_group(
@@ -443,15 +557,16 @@ async def fetch_services(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
+    cache: IikoCache | None = None,
 ) -> list[ExternalMenu]:
     """Return the external menus from ``POST /api/2/menu``.
 
     The request has no body. Full menus and the stop-list are not loaded.
     An empty list is a valid result. A non-200 response becomes ``IikoError``
     with that status. An invalid body becomes ``IikoError`` with status 502.
-    A 401 is not retried.
+    A 401 is not retried. When ``cache`` is omitted, iiko is called as before.
     """
-    body = await _post(client, token, settings, _MENUS_PATH, None)
+    body = await _load_menus_list(client, token, settings, cache)
     return _read_external_menus(body, token, settings)
 
 
@@ -460,33 +575,46 @@ async def fetch_service_menu(
     token: str,
     settings: Settings,
     service_id: str,
+    cache: IikoCache | None = None,
 ) -> MenuSource | None:
     """Return one MenuV3 object and the stop-list, or None when the id is unknown.
 
-    ``POST /api/1/organizations`` is sent with ``{}``. ``POST /api/2/menu``
-    (no body) and ``POST /api/1/terminal_groups`` run together. Then
-    ``POST /api/menu/v3/by_id`` and ``POST /api/1/stop_lists`` run together.
-    The menu body receives ``externalMenuId``, ``organizationId``, and
-    ``priceCategoryId`` when a category is configured or when the menu list
-    contains exactly one. A non-200 response becomes ``IikoError`` with that
-    status. A 401 is not retried.
+    ``POST /api/1/organizations`` is sent with ``returnAdditionalInfo`` true.
+    ``POST /api/2/menu`` (no body) and ``POST /api/1/terminal_groups`` run
+    together. Then ``POST /api/menu/v3/by_id`` and ``POST /api/1/stop_lists``
+    run together. The menu body receives ``externalMenuId``, ``organizationId``,
+    and ``priceCategoryId`` when a category is configured or when the menu list
+    contains exactly one. Stop-list rows are parsed from the current raw
+    stop-list payload. A non-200 response becomes ``IikoError`` with that
+    status. A 401 is not retried. When ``cache`` is omitted, iiko is called
+    as before.
     """
     organization_id, listed, price_category_id, terminal_group_id = await _load_menu_context(
         client,
         token,
         settings,
+        cache,
     )
     if all(item.id != service_id for item in listed):
         return None
     menu, stop_items = await asyncio.gather(
-        _post(
+        _load_menu_payload(
             client,
             token,
             settings,
-            _MENU_BY_ID_PATH,
-            _menu_body(service_id, organization_id, price_category_id),
+            cache,
+            service_id,
+            organization_id,
+            price_category_id,
         ),
-        _read_stop_items(client, token, settings, organization_id, terminal_group_id),
+        _read_stop_items(
+            client,
+            token,
+            settings,
+            organization_id,
+            terminal_group_id,
+            cache,
+        ),
     )
     return MenuSource(menu=menu, stop_items=stop_items)
 
@@ -496,17 +624,20 @@ async def fetch_menus(
     token: str,
     settings: Settings,
     service_ids: list[str] | None = None,
+    cache: IikoCache | None = None,
 ) -> MenusSource:
     """Return MenuV3 documents and the shared stop-list.
 
     ``service_ids`` None loads every external menu. Otherwise only the ids
     that are in the iiko list are requested. Unknown ids are omitted from
     ``menus`` and stay out of ``known_ids``. Duplicate ids are loaded once.
+    When ``cache`` is omitted, iiko is called as before.
     """
     organization_id, listed, price_category_id, terminal_group_id = await _load_menu_context(
         client,
         token,
         settings,
+        cache,
     )
     known_ids = frozenset(item.id for item in listed)
     if service_ids is None:
@@ -519,19 +650,28 @@ async def fetch_menus(
                 continue
             seen.add(service_id)
             wanted.append(service_id)
-    stop_task = _read_stop_items(client, token, settings, organization_id, terminal_group_id)
+    stop_task = _read_stop_items(
+        client,
+        token,
+        settings,
+        organization_id,
+        terminal_group_id,
+        cache,
+    )
     if not wanted:
         stop_items = await stop_task
         return MenusSource(menus={}, known_ids=known_ids, stop_items=stop_items)
     loaded = await asyncio.gather(
         stop_task,
         *[
-            _post(
+            _load_menu_payload(
                 client,
                 token,
                 settings,
-                _MENU_BY_ID_PATH,
-                _menu_body(service_id, organization_id, price_category_id),
+                cache,
+                service_id,
+                organization_id,
+                price_category_id,
             )
             for service_id in wanted
         ],
@@ -545,26 +685,30 @@ async def fetch_all_menus(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
+    cache: IikoCache | None = None,
 ) -> list[dict[str, Any]]:
     """Return every MenuV3 document, in the order of ``POST /api/2/menu``.
 
     The stop-list is not requested. Delivery pricing uses this list.
+    When ``cache`` is omitted, iiko is called as before.
     """
-    organizations = await _post(client, token, settings, _ORGANIZATIONS_PATH, {})
+    organizations = await _load_organizations(client, token, settings, cache)
     organization_id = _select_organization(organizations, token, settings)
-    menus = await _post(client, token, settings, _MENUS_PATH, None)
+    menus = await _load_menus_list(client, token, settings, cache)
     listed = _read_external_menus(menus, token, settings)
     price_category_id = _select_price_category(menus, token, settings)
     if not listed:
         return []
     loaded = await asyncio.gather(
         *[
-            _post(
+            _load_menu_payload(
                 client,
                 token,
                 settings,
-                _MENU_BY_ID_PATH,
-                _menu_body(item.id, organization_id, price_category_id),
+                cache,
+                item.id,
+                organization_id,
+                price_category_id,
             )
             for item in listed
         ]
@@ -587,13 +731,15 @@ async def _read_stop_items(
     settings: Settings,
     organization_id: str,
     terminal_group_id: str,
+    cache: IikoCache | None = None,
 ) -> list[dict[str, Any]]:
-    body = await _post(
+    body = await _load_stop_list_payload(
         client,
         token,
         settings,
-        _STOP_LISTS_PATH,
-        _stop_list_body(organization_id, terminal_group_id),
+        cache,
+        organization_id,
+        terminal_group_id,
     )
     return _stop_items(body, organization_id, terminal_group_id, token, settings)
 
@@ -602,24 +748,27 @@ async def fetch_stop_list(
     client: httpx.AsyncClient,
     token: str,
     settings: Settings,
+    cache: IikoCache | None = None,
 ) -> list[dict[str, Any]]:
     """Return stop-list rows for the selected terminal group.
 
     Calls ``POST /api/1/organizations``, ``POST /api/1/terminal_groups``, and
     ``POST /api/1/stop_lists``. The menu is not requested. The stop-list body
     is the same one the menu loaders use: the selected organization, the
-    selected terminal group, and ``returnSize`` true. A non-200 response
-    becomes ``IikoError`` with that status. An invalid body becomes
-    ``IikoError`` with status 502. A 401 is not retried.
+    selected terminal group, and ``returnSize`` true. Rows are parsed from
+    the current raw stop-list payload. A non-200 response becomes
+    ``IikoError`` with that status. An invalid body becomes ``IikoError``
+    with status 502. A 401 is not retried. When ``cache`` is omitted, iiko
+    is called as before.
     """
-    organizations = await _post(client, token, settings, _ORGANIZATIONS_PATH, {})
+    organizations = await _load_organizations(client, token, settings, cache)
     organization_id = _select_organization(organizations, token, settings)
-    terminal_groups = await _post(
+    terminal_groups = await _load_terminal_groups(
         client,
         token,
         settings,
-        _TERMINAL_GROUPS_PATH,
-        {"organizationIds": [organization_id]},
+        cache,
+        organization_id,
     )
     terminal_group_id = _select_terminal_group(
         terminal_groups,
@@ -627,4 +776,11 @@ async def fetch_stop_list(
         token,
         settings,
     )
-    return await _read_stop_items(client, token, settings, organization_id, terminal_group_id)
+    return await _read_stop_items(
+        client,
+        token,
+        settings,
+        organization_id,
+        terminal_group_id,
+        cache,
+    )

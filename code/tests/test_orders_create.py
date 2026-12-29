@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import iiko_error_handler
 from app.models import Address, Order, OrderItem, User
@@ -361,6 +362,7 @@ class _Api:
         application.state.settings = self.settings
         application.state.auth = self.auth
         application.state.http_client = None
+        application.state.iiko_cache = create_iiko_cache()
         store = self.store
 
         async def session_override():
@@ -894,6 +896,32 @@ class OrderCreateTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(api.store.orders[key].dishes_total, Decimal("550.00"))
+
+    async def test_repeated_create_reuses_cached_organization(self) -> None:
+        api = _Api()
+        api.application.state.iiko_cache = create_iiko_cache()
+        user = api.add_user("+79990001122")
+        first = await api.request(_pickup(), api.headers(user, uuid.uuid4()))
+        self.assertEqual(first.status_code, 200, first.text)
+        organizations = api.iiko.paths().count("/api/1/organizations")
+        stops = api.iiko.paths().count("/api/1/stop_lists")
+        second = await api.request(_pickup(), api.headers(user, uuid.uuid4()))
+
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(organizations, 1)
+        self.assertEqual(api.iiko.paths().count("/api/1/organizations"), 1)
+        self.assertEqual(
+            api.iiko.bodies("/api/1/organizations"),
+            [{"returnAdditionalInfo": True}],
+        )
+        self.assertEqual(api.iiko.paths().count("/api/1/stop_lists"), stops)
+        self.assertEqual(len(api.iiko.bodies(_CREATE)), 2)
+        created = api.iiko.bodies(_CREATE)[1]
+        assert created is not None
+        self.assertEqual(created["organizationId"], ORG)
+        self.assertNotIn("checkStopList", created)
+        self.assertNotIn("terminalGroupId", created)
+        self._assert_no_forbidden(api)
 
 
 class PaymentSchemaTests(unittest.TestCase):

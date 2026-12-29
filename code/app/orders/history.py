@@ -6,9 +6,11 @@ from ``docs/development/server/iiko/openapi/iiko-cloud-api.yaml``.
 ``organizationIds``, and ``rowsCount``. Order details are stored for 90 days,
 and ``rowsCount`` is at most 200.
 
-``organizationIds`` comes from the place code: ``POST /api/1/organizations``
-with an empty body, then ``_select_organization``. The phone is the current
-guest's phone. Each row's label starts from ``guest_status``. A local
+``organizationIds`` comes from the organizations payload:
+``POST /api/1/organizations`` with ``returnAdditionalInfo`` true, then
+``_select_organization``. When a cache is attached, that payload is reused.
+The phone is the current guest's phone. Each row's label starts from
+``guest_status``. A local
 online order keeps «Оплачен» while iiko is still ``Unconfirmed``,
 ``WaitCooking``, or ``ReadyForCooking``. A cancelled online order that
 never reached iiko is added from the local database. There is no repeat
@@ -28,6 +30,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import get_current_user, get_session
+from app.iiko.cache import (
+    KEY_ORGANIZATIONS,
+    STATE_ATTR,
+    TTL_DICTIONARY_SECONDS,
+    IikoCache,
+)
 from app.iiko.errors import IikoError
 from app.models import Order, OrderItem, Payment, User
 from app.orders.status import guest_status, online_guest_status
@@ -37,6 +45,7 @@ router = APIRouter(prefix="/me/orders", tags=["orders"])
 
 _HISTORY = "/api/1/deliveries/history/by_delivery_date_and_phone"
 _ORGANIZATIONS = "/api/1/organizations"
+_ORGANIZATIONS_BODY: dict[str, object] = {"returnAdditionalInfo": True}
 _ARCHIVE_DAYS = 90
 _ROW_LIMIT = 200
 _PAY_WINDOW = timedelta(minutes=15)
@@ -493,6 +502,30 @@ def _newest_first(rows: list[HistoryOrder]) -> list[HistoryOrder]:
     return [row for _index, row in indexed[:_ROW_LIMIT]]
 
 
+def _app_cache(request: Request) -> IikoCache | None:
+    cache = getattr(request.app.state, STATE_ATTR, None)
+    if isinstance(cache, IikoCache):
+        return cache
+    return None
+
+
+async def _load_organizations(
+    client: Any,
+    token: str,
+    settings: Any,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Raw organizations payload. Cached when ``cache`` is set."""
+    from app.iiko.transport import post
+
+    async def loader() -> dict[str, Any]:
+        return await post(client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY)
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, loader)
+
+
 async def _history(
     client: Any,
     token: str,
@@ -500,13 +533,14 @@ async def _history(
     phone: str,
     session: AsyncSession,
     user_id: UUID,
+    cache: IikoCache | None = None,
 ) -> OrderHistory:
     """Resolve the place, then read this phone's archive and local cancels."""
     from app.iiko.catalog import _select_organization
     from app.iiko.transport import post
 
     moment = moscow_now()
-    organizations = await post(client, token, settings, _ORGANIZATIONS, {})
+    organizations = await _load_organizations(client, token, settings, cache)
     organization_id = _select_organization(organizations, token, settings)
     payload = await post(
         client,
@@ -540,8 +574,17 @@ async def list_orders(
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
+    cache = _app_cache(request)
 
     async def load(iiko_client: httpx.AsyncClient, token: str, iiko_settings: Settings) -> OrderHistory:
-        return await _history(iiko_client, token, iiko_settings, user.phone, session, user.id)
+        return await _history(
+            iiko_client,
+            token,
+            iiko_settings,
+            user.phone,
+            session,
+            user.id,
+            cache,
+        )
 
     return await _load_iiko(auth, client, settings, load, "order history request failed")

@@ -19,6 +19,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import iiko_error_handler
 from app.models import Order, OrderItem, User
@@ -222,6 +223,7 @@ class _Api:
         application.state.settings = _settings()
         application.state.auth = self.auth
         application.state.http_client = None
+        application.state.iiko_cache = create_iiko_cache()
         store = self.store
 
         async def session_override():
@@ -426,7 +428,7 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
             api.iiko.bodies(_COMMAND),
             [{"organizationId": ORG, "correlationId": CORR}],
         )
-        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{}])
+        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{"returnAdditionalInfo": True}])
         saved = api.store.orders[order.id]
         self.assertEqual(saved.submit_state, "accepted")
         self.assertEqual(saved.guest_status, "Принят")
@@ -498,7 +500,8 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["guest_status"], "Принят")
         self.assertEqual(api.auth.invalidated, 1)
         self.assertEqual(api.iiko.paths().count(_COMMAND), 2)
-        self.assertEqual(api.iiko.paths().count(_ORGANIZATIONS), 2)
+        self.assertEqual(api.iiko.paths().count(_ORGANIZATIONS), 1)
+        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{"returnAdditionalInfo": True}])
         self.assertEqual(api.iiko.bodies(_COMMAND)[-1], {"organizationId": ORG, "correlationId": CORR})
 
     async def test_accepted_get_reads_by_id_and_skips_command_status(self) -> None:
@@ -522,7 +525,10 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
             api.iiko.bodies(_BY_ID),
             [{"organizationId": ORG, "orderIds": [str(order.id)]}],
         )
-        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{}, {}])
+        self.assertEqual(
+            api.iiko.bodies(_ORGANIZATIONS),
+            [{"returnAdditionalInfo": True}],
+        )
         saved = api.store.orders[order.id]
         self.assertEqual(saved.iiko_status, "CookingStarted")
         self.assertEqual(saved.guest_status, "Готовится")
@@ -894,6 +900,32 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"orders": []})
         self.assertEqual(api.iiko.calls, [])
+
+    async def test_repeated_status_reuses_cached_organization(self) -> None:
+        api = _Api({_COMMAND: _command("Success")})
+        api.application.state.iiko_cache = create_iiko_cache()
+        user = api.add_user("+79990001122")
+        order = api.add_order(user)
+        opened = await api.get(order.id, user)
+        self.assertEqual(opened.status_code, 200, opened.text)
+        self.assertEqual(opened.json()["submit_state"], "accepted")
+        api.iiko.responses[_BY_ID] = _by_id(order.id, "CookingStarted")
+        again = await api.get(order.id, user)
+
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()["guest_status"], "Готовится")
+        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{"returnAdditionalInfo": True}])
+        self.assertEqual(api.iiko.paths().count(_COMMAND), 1)
+        self.assertEqual(api.iiko.paths().count(_BY_ID), 1)
+        self.assertEqual(
+            api.iiko.bodies(_COMMAND),
+            [{"organizationId": ORG, "correlationId": CORR}],
+        )
+        self.assertEqual(
+            api.iiko.bodies(_BY_ID),
+            [{"organizationId": ORG, "orderIds": [str(order.id)]}],
+        )
+        self._assert_no_forbidden(api)
 
 
 if __name__ == "__main__":

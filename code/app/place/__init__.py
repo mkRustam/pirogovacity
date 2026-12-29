@@ -21,27 +21,45 @@ router = APIRouter(prefix="/place", tags=["place"])
 @router.get("", response_model=PlaceView)
 async def get_place(request: Request) -> PlaceView:
     """Name, address, opening hours, and 30-minute slots."""
-    from app.main import _load_iiko
+    from app.main import _load_iiko, app_iiko_cache
 
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
-    return await _load_iiko(auth, client, settings, load_place, "place request failed")
+    cache = app_iiko_cache(request.app)
+
+    async def load(
+        iiko_client: httpx.AsyncClient,
+        token: str,
+        iiko_settings: Settings,
+    ) -> PlaceView:
+        return await load_place(iiko_client, token, iiko_settings, cache)
+
+    return await _load_iiko(auth, client, settings, load, "place request failed")
 
 
 @router.get("/pickup-points", response_model=PickupPointsView)
 async def get_pickup_points(request: Request) -> PickupPointsView:
     """Pickup points: organization name and restaurant address."""
-    from app.main import _load_iiko
+    from app.main import _load_iiko, app_iiko_cache
 
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
+    cache = app_iiko_cache(request.app)
+
+    async def load(
+        iiko_client: httpx.AsyncClient,
+        token: str,
+        iiko_settings: Settings,
+    ) -> PickupPointsView:
+        return await load_pickup_points(iiko_client, token, iiko_settings, cache)
+
     return await _load_iiko(
         auth,
         client,
         settings,
-        load_pickup_points,
+        load,
         "pickup points request failed",
     )
 
@@ -49,18 +67,19 @@ async def get_pickup_points(request: Request) -> PickupPointsView:
 @router.post("/delivery", response_model=DeliveryQuote)
 async def check_delivery(body: DeliveryCheck, request: Request) -> DeliveryQuote:
     """Whether courier delivery is possible, and the delivery fee."""
-    from app.main import _load_iiko
+    from app.main import _load_iiko, app_iiko_cache
 
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
+    cache = app_iiko_cache(request.app)
 
     async def load(
         iiko_client: httpx.AsyncClient,
         token: str,
         iiko_settings: Settings,
     ) -> DeliveryQuote:
-        return await load_delivery(iiko_client, token, iiko_settings, body)
+        return await load_delivery(iiko_client, token, iiko_settings, body, cache)
 
     return await _load_iiko(auth, client, settings, load, "delivery request failed")
 

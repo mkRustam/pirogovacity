@@ -19,6 +19,7 @@ from sqlalchemy.dialects import postgresql
 from app.auth import router as auth_router
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import (
     check_stop_list,
@@ -593,6 +594,7 @@ class ScenarioStand:
         application.add_exception_handler(IikoError, iiko_error_handler)
         application.state.settings = self.settings
         application.state.auth = self.auth
+        application.state.iiko_cache = create_iiko_cache()
         store = self.store
 
         async def session_override():

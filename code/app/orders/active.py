@@ -7,9 +7,9 @@ including unpaid online rows that have not been cancelled. ``GET
 Paths are in the local iikoCloud OpenAPI snapshot
 ``docs/development/server/iiko/openapi/iiko-cloud-api.yaml``:
 
-- ``POST /api/1/organizations`` — ``GetOrganizationsRequest`` may be empty.
-  ``organizationId`` is chosen with ``_select_organization``. It is not
-  stored on the order.
+- ``POST /api/1/organizations`` — requested with ``returnAdditionalInfo``
+  true. ``organizationId`` is chosen with ``_select_organization``. It is
+  not stored on the order. When a cache is attached, that payload is reused.
 - ``POST /api/1/commands/status`` — ``GetCommandStatusRequest`` requires
   ``organizationId`` and ``correlationId``. ``state`` is ``InProgress``,
   ``Success``, or ``Error``.
@@ -51,6 +51,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import get_current_user, get_session
+from app.iiko.cache import (
+    KEY_ORGANIZATIONS,
+    STATE_ATTR,
+    TTL_DICTIONARY_SECONDS,
+    IikoCache,
+)
 from app.iiko.catalog import _select_organization
 from app.iiko.errors import IikoError
 from app.iiko.transport import post
@@ -61,6 +67,7 @@ from app.place.hours import as_moscow
 router = APIRouter(prefix="/me/orders", tags=["orders"])
 
 _ORGANIZATIONS = "/api/1/organizations"
+_ORGANIZATIONS_BODY: dict[str, object] = {"returnAdditionalInfo": True}
 _COMMAND = "/api/1/commands/status"
 _BY_ID = "/api/1/deliveries/by_id"
 _ACCEPTED = "Принят"
@@ -220,15 +227,49 @@ async def _items(session: AsyncSession, order_id: UUID) -> list[OrderItem]:
     return list(found.all())
 
 
-async def _organization_id(client: Any, token: str, settings: Any) -> str:
+def _app_cache(request: Request) -> IikoCache | None:
+    cache = getattr(request.app.state, STATE_ATTR, None)
+    if isinstance(cache, IikoCache):
+        return cache
+    return None
+
+
+async def _load_organizations(
+    client: Any,
+    token: str,
+    settings: Any,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Raw organizations payload. Cached when ``cache`` is set."""
+
+    async def loader() -> dict[str, Any]:
+        return await post(client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY)
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, loader)
+
+
+async def _organization_id(
+    client: Any,
+    token: str,
+    settings: Any,
+    cache: IikoCache | None = None,
+) -> str:
     """Id of the place organization. Same choice as payment types."""
-    body = await post(client, token, settings, _ORGANIZATIONS, {})
+    body = await _load_organizations(client, token, settings, cache)
     return _select_organization(body, token, settings)
 
 
-async def _command_state(client: Any, token: str, settings: Any, correlation_id: str) -> str:
+async def _command_state(
+    client: Any,
+    token: str,
+    settings: Any,
+    correlation_id: str,
+    cache: IikoCache | None = None,
+) -> str:
     """``state`` of ``POST /api/1/commands/status`` for this order's command."""
-    organization_id = await _organization_id(client, token, settings)
+    organization_id = await _organization_id(client, token, settings, cache)
     body = await post(
         client,
         token,
@@ -247,9 +288,10 @@ async def _matched_delivery(
     token: str,
     settings: Any,
     order_id: UUID,
+    cache: IikoCache | None = None,
 ) -> dict[str, Any] | None:
     """One ``orders[]`` row from ``POST /api/1/deliveries/by_id``, or None."""
-    organization_id = await _organization_id(client, token, settings)
+    organization_id = await _organization_id(client, token, settings, cache)
     body = await post(
         client,
         token,
@@ -282,9 +324,15 @@ def _kitchen_from_matched(matched: dict[str, Any]) -> str:
     return status
 
 
-async def _kitchen_status(client: Any, token: str, settings: Any, order_id: UUID) -> str | None:
+async def _kitchen_status(
+    client: Any,
+    token: str,
+    settings: Any,
+    order_id: UUID,
+    cache: IikoCache | None = None,
+) -> str | None:
     """Delivery status from ``POST /api/1/deliveries/by_id``, or None if it is not ready."""
-    matched = await _matched_delivery(client, token, settings, order_id)
+    matched = await _matched_delivery(client, token, settings, order_id, cache)
     if matched is None:
         return None
     creation = matched.get("creationStatus")
@@ -359,9 +407,10 @@ async def _recover_expired_command(
     load_iiko: Any,
 ) -> None:
     """``commands/status`` returned 410. Read the delivery by order id."""
+    cache = _app_cache(request)
 
     async def load(client: Any, token: str, settings: Any) -> dict[str, Any] | None:
-        return await _matched_delivery(client, token, settings, order.id)
+        return await _matched_delivery(client, token, settings, order.id, cache)
 
     matched = await _iiko(request, load_iiko, load)
     if matched is None:
@@ -385,9 +434,10 @@ async def _settle(request: Request, session: AsyncSession, order: Order, load_ii
     ``410`` means the correlation id is gone. The delivery is then read by id.
     """
     correlation_id = _correlation(order)
+    cache = _app_cache(request)
 
     async def load(client: Any, token: str, settings: Any) -> str:
-        return await _command_state(client, token, settings, correlation_id)
+        return await _command_state(client, token, settings, correlation_id, cache)
 
     try:
         state = await _iiko(request, load_iiko, load)
@@ -409,8 +459,10 @@ async def _settle(request: Request, session: AsyncSession, order: Order, load_ii
 async def _refresh(request: Request, session: AsyncSession, order: Order, load_iiko: Any) -> None:
     """Read the kitchen status and store the guest label."""
 
+    cache = _app_cache(request)
+
     async def load(client: Any, token: str, settings: Any) -> str | None:
-        return await _kitchen_status(client, token, settings, order.id)
+        return await _kitchen_status(client, token, settings, order.id, cache)
 
     status = await _iiko(request, load_iiko, load)
     if status is None:

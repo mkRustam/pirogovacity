@@ -5,10 +5,14 @@ retry a rejected token: ``app.main._load_iiko`` retries a 401 once.
 
 A non-200 response becomes ``IikoError`` with that status. A network failure
 or a body that is not a JSON object becomes ``IikoError`` with status 502.
-Secrets from the token and settings are removed from error text.
+When the response has a usable ``Retry-After`` header, that delay in seconds
+is stored on the exception as ``retry_after``. Secrets from the token and
+settings are removed from error text.
 """
 
 import json
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -62,11 +66,15 @@ async def post(
         found_correlation_id = None
         if isinstance(payload, dict):
             found_correlation_id = correlation_id(payload, token, settings)
-        raise IikoError(
+        error = IikoError(
             _error_message(path, response.status_code, payload, token, settings),
             status=response.status_code,
             correlation_id=found_correlation_id,
         )
+        delay = _retry_after_seconds(response)
+        if delay is not None:
+            error.retry_after = delay
+        raise error
     if not isinstance(payload, dict):
         raise IikoError(
             f"iiko response from {path} is invalid",
@@ -113,3 +121,32 @@ def _parse_json(response: httpx.Response) -> Any:
         return response.json()
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """Return ``Retry-After`` as seconds, or ``None`` when it is absent or invalid."""
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = None
+    else:
+        if seconds < 0 or seconds != seconds:
+            return None
+        return seconds
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    delay = (when - datetime.now(timezone.utc)).total_seconds()
+    if delay < 0:
+        return 0.0
+    return delay
+

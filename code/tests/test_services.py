@@ -7,6 +7,7 @@ import httpx
 from fastapi import FastAPI
 
 from app.config import Settings
+from app.iiko.cache import IikoCache, create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import get_market_menu, get_service_menu, get_services, iiko_error_handler
 
@@ -112,8 +113,13 @@ class _Iiko:
 
 
 class _Api:
-    def __init__(self, menus: list[dict[str, str]] | None = None) -> None:
+    def __init__(
+        self,
+        menus: list[dict[str, str]] | None = None,
+        cache: IikoCache | None = None,
+    ) -> None:
         self.iiko = _Iiko(menus)
+        self.cache = create_iiko_cache() if cache is None else cache
         application = FastAPI()
         application.add_api_route("/services", get_services, methods=["GET"])
         application.add_api_route("/services/{service_id}/menu", get_service_menu, methods=["GET"])
@@ -122,6 +128,7 @@ class _Api:
         application.state.settings = _settings()
         application.state.auth = _Auth()
         application.state.http_client = None
+        application.state.iiko_cache = self.cache
         self.application = application
 
     async def get(self, path: str) -> httpx.Response:
@@ -193,6 +200,45 @@ class ServiceRouteTests(unittest.IsolatedAsyncioTestCase):
         api = _Api()
         response = await api.get("/menu")
         self.assertEqual(response.status_code, 404)
+
+    async def test_organizations_are_requested_with_additional_info(self) -> None:
+        api = _Api()
+        response = await api.get(f"/services/{GYRO}/menu")
+        self.assertEqual(response.status_code, 200, response.text)
+        org_bodies = [body for path, body in api.iiko.calls if path == "/api/1/organizations"]
+        self.assertEqual(org_bodies, [{"returnAdditionalInfo": True}])
+
+    async def test_second_services_call_with_cache_does_not_hit_iiko(self) -> None:
+        api = _Api(cache=create_iiko_cache())
+        first = await api.get("/services")
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(api.iiko.paths(), ["/api/2/menu"])
+        second = await api.get("/services")
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json(), first.json())
+        self.assertEqual(api.iiko.paths(), ["/api/2/menu"])
+
+    async def test_second_menu_call_with_cache_does_not_hit_iiko(self) -> None:
+        api = _Api(cache=create_iiko_cache())
+        first = await api.get(f"/services/{GYRO}/menu")
+        self.assertEqual(first.status_code, 200, first.text)
+        paths_after_first = list(api.iiko.paths())
+        self.assertIn("/api/menu/v3/by_id", paths_after_first)
+        self.assertIn("/api/1/stop_lists", paths_after_first)
+        second = await api.get(f"/services/{GYRO}/menu")
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json(), first.json())
+        self.assertEqual(api.iiko.paths(), paths_after_first)
+
+    async def test_second_market_call_with_cache_does_not_hit_iiko(self) -> None:
+        api = _Api(cache=create_iiko_cache())
+        first = await api.get("/market/menu")
+        self.assertEqual(first.status_code, 200, first.text)
+        paths_after_first = list(api.iiko.paths())
+        second = await api.get("/market/menu")
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json(), first.json())
+        self.assertEqual(api.iiko.paths(), paths_after_first)
 
 
 if __name__ == "__main__":

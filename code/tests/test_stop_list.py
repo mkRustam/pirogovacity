@@ -6,9 +6,12 @@ import unittest
 import httpx
 
 from app.config import Settings
+from app.iiko.cache import KEY_STOP_LIST, create_iiko_cache
 from app.iiko.catalog import (
     _select_terminal_group,
     _stop_items,
+    fetch_all_menus,
+    fetch_menus,
     fetch_service_menu,
     fetch_services,
     fetch_stop_list,
@@ -340,6 +343,7 @@ class FetchMenuRequestTests(unittest.IsolatedAsyncioTestCase):
             "returnSize": True,
         }), calls)
         self.assertIn(("/api/1/terminal_groups", {"organizationIds": [ORG]}), calls)
+        self.assertIn(("/api/1/organizations", {"returnAdditionalInfo": True}), calls)
 
 
 class StopListEndpointTests(unittest.TestCase):
@@ -439,6 +443,169 @@ class FetchStopListRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             calls,
             ["/api/1/organizations", "/api/1/terminal_groups", "/api/1/stop_lists"],
+        )
+
+
+def _catalog_handler(
+    calls: list[tuple[str, dict | None]],
+    stop_payload: dict | None = None,
+    stop_payload_factory=None,
+):
+    payload = LIVE_STOP_LIST if stop_payload is None else stop_payload
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.url.path, body))
+        if request.url.path == "/api/1/organizations":
+            return httpx.Response(200, json={"organizations": [{"id": ORG, "name": "Мой ресторан"}]})
+        if request.url.path == "/api/2/menu":
+            return httpx.Response(
+                200,
+                json={"externalMenus": [{"id": "menu-ext", "name": "Внешнее"}], "priceCategories": []},
+            )
+        if request.url.path == "/api/1/terminal_groups":
+            return httpx.Response(
+                200,
+                json={
+                    "correlationId": "c",
+                    "terminalGroups": [
+                        {"organizationId": ORG, "items": [{"id": GROUP, "name": "Основная группа"}]}
+                    ],
+                    "terminalGroupsInSleep": [],
+                },
+            )
+        if request.url.path == "/api/menu/v3/by_id":
+            return httpx.Response(200, json=_menu_payload())
+        if request.url.path == "/api/1/stop_lists":
+            current = stop_payload_factory() if stop_payload_factory is not None else payload
+            return httpx.Response(200, json=current)
+        raise AssertionError(request.url.path)
+
+    return handler
+
+
+class CatalogCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_second_cached_menu_call_does_not_hit_iiko(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        cache = create_iiko_cache()
+        transport = httpx.MockTransport(_catalog_handler(calls))
+        async with httpx.AsyncClient(transport=transport) as client:
+            first = await fetch_service_menu(client, "token-value", _settings(), "menu-ext", cache)
+            paths_after_first = [path for path, _body in calls]
+            second = await fetch_service_menu(client, "token-value", _settings(), "menu-ext", cache)
+
+        assert first is not None
+        assert second is not None
+        self.assertEqual(first.menu["id"], "menu-1")
+        self.assertEqual(second.stop_items, first.stop_items)
+        self.assertEqual([path for path, _body in calls], paths_after_first)
+        self.assertIn(("/api/1/organizations", {"returnAdditionalInfo": True}), calls)
+
+    async def test_second_cached_stop_list_call_does_not_hit_iiko(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        cache = create_iiko_cache()
+        transport = httpx.MockTransport(_catalog_handler(calls))
+        async with httpx.AsyncClient(transport=transport) as client:
+            first = await fetch_stop_list(client, "token-value", _settings(), cache)
+            paths_after_first = [path for path, _body in calls]
+            second = await fetch_stop_list(client, "token-value", _settings(), cache)
+
+        self.assertEqual(len(first), 3)
+        self.assertEqual(second, first)
+        self.assertEqual(
+            paths_after_first,
+            ["/api/1/organizations", "/api/1/terminal_groups", "/api/1/stop_lists"],
+        )
+        self.assertEqual([path for path, _body in calls], paths_after_first)
+        self.assertEqual(calls[0], ("/api/1/organizations", {"returnAdditionalInfo": True}))
+
+    async def test_second_cached_fetch_menus_and_all_menus_do_not_hit_iiko(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        cache = create_iiko_cache()
+        transport = httpx.MockTransport(_catalog_handler(calls))
+        async with httpx.AsyncClient(transport=transport) as client:
+            listed = await fetch_services(client, "token-value", _settings(), cache)
+            menus = await fetch_menus(client, "token-value", _settings(), cache=cache)
+            all_menus = await fetch_all_menus(client, "token-value", _settings(), cache)
+            paths_after_first = [path for path, _body in calls]
+            listed_again = await fetch_services(client, "token-value", _settings(), cache)
+            menus_again = await fetch_menus(client, "token-value", _settings(), cache=cache)
+            all_menus_again = await fetch_all_menus(client, "token-value", _settings(), cache)
+
+        self.assertEqual([item.id for item in listed], ["menu-ext"])
+        self.assertEqual(listed_again, listed)
+        self.assertEqual(menus.known_ids, frozenset({"menu-ext"}))
+        self.assertEqual(menus_again.menus, menus.menus)
+        self.assertEqual(len(all_menus), 1)
+        self.assertEqual(all_menus_again, all_menus)
+        self.assertEqual([path for path, _body in calls], paths_after_first)
+
+    async def test_stop_overlay_uses_current_stop_list_without_reloading_menu(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        stop_payload = {"correlationId": "c", "terminalGroupStopLists": []}
+        cache = create_iiko_cache()
+        transport = httpx.MockTransport(
+            _catalog_handler(calls, stop_payload_factory=lambda: stop_payload)
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            first = await fetch_service_menu(client, "token-value", _settings(), "menu-ext", cache)
+            stop_payload.clear()
+            stop_payload.update(LIVE_STOP_LIST)
+            cache.invalidate(KEY_STOP_LIST)
+            second = await fetch_service_menu(client, "token-value", _settings(), "menu-ext", cache)
+
+        assert first is not None
+        assert second is not None
+        self.assertEqual(first.stop_items, [])
+        self.assertEqual(len(second.stop_items), 3)
+        self.assertEqual(second.menu, first.menu)
+        menu_loads = [path for path, _body in calls if path == "/api/menu/v3/by_id"]
+        stop_loads = [path for path, _body in calls if path == "/api/1/stop_lists"]
+        self.assertEqual(len(menu_loads), 1)
+        self.assertEqual(len(stop_loads), 2)
+        dishes = {
+            dish.product_id: dish
+            for dish in to_guest_menu(second.menu, second.stop_items).categories[0].items
+        }
+        self.assertTrue(dishes[WHOLE_A].stopped)
+
+    async def test_without_cache_second_call_still_hits_iiko(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url.path)
+            if request.url.path == "/api/1/organizations":
+                return httpx.Response(200, json={"organizations": [{"id": ORG, "name": "Мой ресторан"}]})
+            if request.url.path == "/api/1/terminal_groups":
+                return httpx.Response(
+                    200,
+                    json={
+                        "correlationId": "c",
+                        "terminalGroups": [
+                            {"organizationId": ORG, "items": [{"id": GROUP, "name": "Основная группа"}]}
+                        ],
+                        "terminalGroupsInSleep": [],
+                    },
+                )
+            if request.url.path == "/api/1/stop_lists":
+                return httpx.Response(200, json=LIVE_STOP_LIST)
+            raise AssertionError(request.url.path)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await fetch_stop_list(client, "token-value", _settings())
+            await fetch_stop_list(client, "token-value", _settings())
+
+        self.assertEqual(
+            calls,
+            [
+                "/api/1/organizations",
+                "/api/1/terminal_groups",
+                "/api/1/stop_lists",
+                "/api/1/organizations",
+                "/api/1/terminal_groups",
+                "/api/1/stop_lists",
+            ],
         )
 
 

@@ -13,6 +13,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import iiko_error_handler
 from app.models import Order, OrderItem, User
@@ -178,6 +179,7 @@ class _Api:
         application.state.settings = _settings()
         application.state.auth = self.auth
         application.state.http_client = None
+        application.state.iiko_cache = create_iiko_cache()
         users = self.users
         local_orders = self.local_orders
         local_items = self.local_items
@@ -382,7 +384,7 @@ def _order(
 class OrderHistoryTests(unittest.IsolatedAsyncioTestCase):
     def _assert_archive_request(self, api: _Api, phone: str) -> None:
         self.assertTrue(_FORBIDDEN.isdisjoint(api.iiko.paths()))
-        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{}])
+        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{"returnAdditionalInfo": True}])
         bodies = api.iiko.bodies(_HISTORY)
         self.assertEqual(len(bodies), 1)
         body = bodies[0]
@@ -697,3 +699,16 @@ class OrderHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["address"]["street"], "Ленина")
         self.assertEqual(row["items"][0]["service_id"], "menu-ext")
         self.assertEqual(row["items"][0]["image_url"], "https://cdn.example/gyro.jpg")
+
+    async def test_repeated_history_reuses_cached_organization(self) -> None:
+        api = _Api([_order(1)])
+        api.application.state.iiko_cache = create_iiko_cache()
+        guest = api.add_user(PHONE)
+        first = await api.get(guest)
+        second = await api.get(guest)
+
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(api.iiko.bodies(_ORGANIZATIONS), [{"returnAdditionalInfo": True}])
+        self.assertEqual(api.iiko.paths().count(_HISTORY), 2)
+        self.assertTrue(_FORBIDDEN.isdisjoint(api.iiko.paths()))

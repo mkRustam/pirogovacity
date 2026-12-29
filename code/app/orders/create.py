@@ -31,6 +31,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import get_current_user, get_session
+from app.iiko.cache import (
+    KEY_ORGANIZATIONS,
+    STATE_ATTR,
+    TTL_DICTIONARY_SECONDS,
+    IikoCache,
+)
 from app.me.addresses import delivery_line1, iiko_address_error
 from app.models import Address, Order, OrderItem, Payment, SubmitState, User
 
@@ -38,6 +44,7 @@ router = APIRouter(prefix="/me/orders", tags=["orders"])
 
 _CREATE = "/api/1/deliveries/create"
 _ORGANIZATIONS = "/api/1/organizations"
+_ORGANIZATIONS_BODY: dict[str, object] = {"returnAdditionalInfo": True}
 _SLOT_TIME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
 _CENTS = Decimal("0.01")
 _ONLINE = "online payment is not available"
@@ -396,6 +403,42 @@ def _copy(address: Address | None, name: str) -> str | None:
     return getattr(address, name)
 
 
+def _app_cache(request: Request) -> IikoCache | None:
+    cache = getattr(request.app.state, STATE_ATTR, None)
+    if isinstance(cache, IikoCache):
+        return cache
+    return None
+
+
+async def _load_organizations(
+    client: Any,
+    token: str,
+    settings: Any,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Raw organizations payload. Cached when ``cache`` is set."""
+    from app.iiko.transport import post
+
+    async def loader() -> dict[str, Any]:
+        return await post(client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY)
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, loader)
+
+
+async def _organization_id(
+    client: Any,
+    token: str,
+    settings: Any,
+    cache: IikoCache | None = None,
+) -> str:
+    from app.iiko.catalog import _select_organization
+
+    organizations = await _load_organizations(client, token, settings, cache)
+    return _select_organization(organizations, token, settings)
+
+
 async def _check(
     client: Any,
     token: str,
@@ -403,6 +446,7 @@ async def _check(
     *,
     body: CreateOrder,
     address: Address | None,
+    cache: IikoCache | None = None,
 ) -> _Checked | _Rejection:
     """Open place, slot, stop-list, price, and zone. Does not create in iiko."""
     from app.iiko.catalog import fetch_menus
@@ -410,7 +454,7 @@ async def _check(
     from app.place.service import load_delivery, load_place
     from app.stop_list import StopQuery, check_stops
 
-    place = await load_place(client, token, settings)
+    place = await load_place(client, token, settings, cache=cache)
     if not place.open:
         return _Rejection(422, _CLOSED)
     if body.time != "asap" and body.time not in place.slots:
@@ -421,6 +465,7 @@ async def _check(
         token,
         settings,
         [item.service_id for item in body.items],
+        cache=cache,
     )
     queries = [StopQuery(product_id=item.product_id, size_id=item.size_id) for item in body.items]
     if any(match.stopped for match in check_stops(queries, source.stop_items).items):
@@ -439,7 +484,7 @@ async def _check(
             dishes_total=float(dishes_total),
             time=body.time,
         )
-        quote = await load_delivery(client, token, settings, check)
+        quote = await load_delivery(client, token, settings, check, cache=cache)
         if not quote.in_zone:
             return _Rejection(422, _OUTSIDE)
         if quote.delivery_fee is not None:
@@ -456,18 +501,17 @@ async def _place(
     body: CreateOrder,
     address: Address | None,
     order_id: UUID,
+    cache: IikoCache | None = None,
 ) -> _Placed | _Rejection:
     """Checks, then ``POST /api/1/deliveries/create``. A rejection skips create."""
-    from app.iiko.catalog import _select_organization
     from app.iiko.errors import IikoError
     from app.iiko.transport import correlation_id, post
 
-    checked = await _check(client, token, settings, body=body, address=address)
+    checked = await _check(client, token, settings, body=body, address=address, cache=cache)
     if isinstance(checked, _Rejection):
         return checked
 
-    organizations = await post(client, token, settings, _ORGANIZATIONS, {})
-    organization_id = _select_organization(organizations, token, settings)
+    organization_id = await _organization_id(client, token, settings, cache)
     created = await post(
         client,
         token,
@@ -539,6 +583,7 @@ async def create_order(
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
+    cache = _app_cache(request)
 
     if body.payment == "online":
         if not online_ready(settings):
@@ -553,6 +598,7 @@ async def create_order(
             settings=settings,
             client=client,
             auth=auth,
+            cache=cache,
         )
 
     async def load(iiko_client: httpx.AsyncClient, token: str, iiko_settings: Settings) -> _Placed | _Rejection:
@@ -564,6 +610,7 @@ async def create_order(
             body=body,
             address=address,
             order_id=order_id,
+            cache=cache,
         )
 
     placed = await _load_iiko(auth, client, settings, load, "order request failed")
@@ -649,12 +696,20 @@ async def _create_online(
     settings: Any,
     client: Any,
     auth: Any,
+    cache: IikoCache | None = None,
 ) -> OrderCreated:
     """Save the online order, then open a YooKassa payment. iiko is not called."""
     from app.main import _load_iiko
 
     async def load(iiko_client: Any, token: str, iiko_settings: Any) -> _Checked | _Rejection:
-        return await _check(iiko_client, token, iiko_settings, body=body, address=address)
+        return await _check(
+            iiko_client,
+            token,
+            iiko_settings,
+            body=body,
+            address=address,
+            cache=cache,
+        )
 
     checked = await _load_iiko(auth, client, settings, load, "order request failed")
     if isinstance(checked, _Rejection):

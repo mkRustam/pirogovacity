@@ -197,13 +197,14 @@ async def _require_in_zone(request: Request, body: AddressIn) -> None:
 
     from app.config import Settings
     from app.iiko.auth import IikoAuth
-    from app.main import _load_iiko
+    from app.main import _load_iiko, app_iiko_cache
     from app.place.schemas import DeliveryCheck
     from app.place.service import load_delivery
 
     settings: Settings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
     auth: IikoAuth = request.app.state.auth
+    cache = app_iiko_cache(request.app)
     check = DeliveryCheck(latitude=body.latitude, longitude=body.longitude)
 
     async def load(
@@ -211,7 +212,7 @@ async def _require_in_zone(request: Request, body: AddressIn) -> None:
         token: str,
         iiko_settings: Settings,
     ) -> object:
-        return await load_delivery(iiko_client, token, iiko_settings, check)
+        return await load_delivery(iiko_client, token, iiko_settings, check, cache)
 
     loaded = await _load_iiko(auth, client, settings, load, "delivery request failed")
     if not loaded.in_zone:

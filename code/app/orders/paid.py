@@ -3,7 +3,8 @@
 The iiko paths are in the local snapshot
 ``docs/development/server/iiko/openapi/iiko-cloud-api.yaml``:
 
-- ``POST /api/1/stop_lists`` — recheck after payment, as scenario A requires.
+- Menu and stop-list after payment come from ``fetch_menus``. There is no
+  separate live stop-list request on this path.
 - ``POST /api/1/payment_types`` — ``paymentTypeKind`` of the configured type.
 - ``POST /api/1/deliveries/create`` — ``payments`` is optional on create.
   A paid online order sends ``paymentTypeKind``, ``sum``, ``paymentTypeId``,
@@ -29,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.iiko.auth import IikoAuth
+from app.iiko.cache import KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, IikoCache
 from app.iiko.catalog import _select_organization, fetch_menus
 from app.iiko.errors import IikoError
 from app.iiko.transport import correlation_id, post
@@ -56,6 +58,7 @@ from app.yookassa import (
 _LOG = logging.getLogger(__name__)
 _CREATE = "/api/1/deliveries/create"
 _ORGANIZATIONS = "/api/1/organizations"
+_ORGANIZATIONS_BODY: dict[str, object] = {"returnAdditionalInfo": True}
 _PAYMENT_TYPES = "/api/1/payment_types"
 _CANCELLED = "Отменён"
 _CENTS = Decimal("0.01")
@@ -84,6 +87,7 @@ async def confirm_from_payment_id(
     yookassa_client: httpx.AsyncClient,
     auth: IikoAuth,
     payment_id: str,
+    cache: IikoCache | None = None,
 ) -> None:
     """GET the payment, then fulfill, refund, or cancel from that status."""
     payload = await get_payment(yookassa_client, settings, payment_id)
@@ -99,6 +103,7 @@ async def confirm_from_payment_id(
             iiko_client=iiko_client,
             yookassa_client=yookassa_client,
             auth=auth,
+            cache=cache,
         )
         return
     if status == "canceled" and _awaiting_payment(order):
@@ -114,6 +119,7 @@ async def fulfill_paid_order(
     iiko_client: httpx.AsyncClient,
     yookassa_client: httpx.AsyncClient,
     auth: IikoAuth,
+    cache: IikoCache | None = None,
 ) -> None:
     """After ``succeeded``: recheck, then create in iiko or refund.
 
@@ -142,7 +148,14 @@ async def fulfill_paid_order(
         return
 
     try:
-        available = await _still_available(session, order, settings, iiko_client, auth)
+        available = await _still_available(
+            session,
+            order,
+            settings,
+            iiko_client,
+            auth,
+            cache,
+        )
     except IikoError:
         _LOG.exception("online recheck failed for order %s", order.id)
         return
@@ -155,7 +168,14 @@ async def fulfill_paid_order(
         )
         return
     try:
-        correlation = await _create_paid(session, order, settings, iiko_client, auth)
+        correlation = await _create_paid(
+            session,
+            order,
+            settings,
+            iiko_client,
+            auth,
+            cache,
+        )
     except IikoError:
         _LOG.exception("online deliveries/create failed for order %s", order.id)
         await refund_paid_order(
@@ -221,6 +241,32 @@ async def refund_if_iiko_failed(
     )
 
 
+async def _load_organizations(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None,
+) -> dict[str, Any]:
+    """Raw organizations payload. Cached when ``cache`` is set."""
+
+    async def loader() -> dict[str, Any]:
+        return await post(client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY)
+
+    if cache is None:
+        return await loader()
+    return await cache.get_or_load(KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, loader)
+
+
+async def _organization_id(
+    client: httpx.AsyncClient,
+    token: str,
+    settings: Settings,
+    cache: IikoCache | None = None,
+) -> str:
+    organizations = await _load_organizations(client, token, settings, cache)
+    return _select_organization(organizations, token, settings)
+
+
 def _awaiting_payment(order: Order) -> bool:
     return (
         order.payment == Payment.ONLINE
@@ -254,6 +300,7 @@ async def _still_available(
     settings: Settings,
     client: httpx.AsyncClient,
     auth: IikoAuth,
+    cache: IikoCache | None = None,
 ) -> bool:
     items = await _items(session, order.id)
 
@@ -263,6 +310,7 @@ async def _still_available(
             token,
             iiko_settings,
             [item.service_id for item in items],
+            cache=cache,
         )
         queries = [StopQuery(product_id=item.product_id, size_id=item.size_id) for item in items]
         if queries and any(match.stopped for match in check_stops(queries, source.stop_items).items):
@@ -301,6 +349,7 @@ async def _still_available(
                 dishes_total=float(order.dishes_total),
                 time=_checkout_time(order.complete_before),
             ),
+            cache=cache,
         )
         if not quote.in_zone:
             return False
@@ -323,6 +372,7 @@ async def _create_paid(
     settings: Settings,
     client: httpx.AsyncClient,
     auth: IikoAuth,
+    cache: IikoCache | None = None,
 ) -> str:
     user = await session.get(User, order.user_id)
     if user is None:
@@ -333,8 +383,7 @@ async def _create_paid(
         raise IikoError("online payment type is not configured", status=502)
 
     async def load(iiko_client: httpx.AsyncClient, token: str, iiko_settings: Settings) -> str:
-        organizations = await post(iiko_client, token, iiko_settings, _ORGANIZATIONS, {})
-        organization_id = _select_organization(organizations, token, iiko_settings)
+        organization_id = await _organization_id(iiko_client, token, iiko_settings, cache)
         kind = await _payment_kind(iiko_client, token, iiko_settings, organization_id, type_id)
         body = _paid_create_body(organization_id, order, user, items, kind, type_id)
         created = await post(iiko_client, token, iiko_settings, _CREATE, body)

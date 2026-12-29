@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.iiko.auth import IikoAuth
+from app.iiko.cache import IikoCache
 from app.models import Order, Payment, SubmitState
 from app.orders.paid import fulfill_paid_order
 from app.yookassa import YooKassaError, get_payment, payment_status
@@ -44,6 +45,7 @@ async def expire_due_online_orders(
     yookassa_client: httpx.AsyncClient,
     auth: IikoAuth,
     now: datetime | None = None,
+    cache: IikoCache | None = None,
 ) -> None:
     """One timeout pass over online orders that still have no iiko id."""
     moment = now if now is not None else datetime.now(timezone.utc)
@@ -64,6 +66,7 @@ async def expire_due_online_orders(
             iiko_client=iiko_client,
             yookassa_client=yookassa_client,
             auth=auth,
+            cache=cache,
         )
 
 
@@ -75,6 +78,7 @@ async def run_timeout_pass(
     yookassa_client: httpx.AsyncClient,
     auth: IikoAuth,
     now: datetime | None = None,
+    cache: IikoCache | None = None,
 ) -> None:
     """Open a session and run one timeout pass."""
     async with session_factory() as session:
@@ -85,6 +89,7 @@ async def run_timeout_pass(
             yookassa_client=yookassa_client,
             auth=auth,
             now=now,
+            cache=cache,
         )
 
 
@@ -96,6 +101,7 @@ async def _expire_one(
     iiko_client: httpx.AsyncClient,
     yookassa_client: httpx.AsyncClient,
     auth: IikoAuth,
+    cache: IikoCache | None = None,
 ) -> None:
     payment_id = (order.yookassa_payment_id or "").strip()
     if not payment_id:
@@ -116,6 +122,7 @@ async def _expire_one(
             iiko_client=iiko_client,
             yookassa_client=yookassa_client,
             auth=auth,
+            cache=cache,
         )
         return
     if status in {"pending", "canceled"}:

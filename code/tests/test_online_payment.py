@@ -16,10 +16,12 @@ from fastapi import FastAPI
 
 from app.config import Settings
 from app.deps import get_session
+from app.iiko.cache import create_iiko_cache
 from app.iiko.errors import IikoError
 from app.main import iiko_error_handler
 from app.models import Address, Order, OrderItem, User
 from app.orders.create import router as create_order_router
+from app.orders.paid import fulfill_paid_order
 from app.orders.timeout import expire_due_online_orders
 from app.tokens import issue_access_token
 from app.yookassa_webhook import router as yookassa_webhook_router
@@ -484,6 +486,7 @@ class _Stand:
         application.add_exception_handler(IikoError, iiko_error_handler)
         application.state.settings = self.settings
         application.state.auth = self.auth
+        application.state.iiko_cache = create_iiko_cache()
         store = self.store
 
         async def session_override():
@@ -976,6 +979,7 @@ class _CreateApi:
         application.add_exception_handler(IikoError, iiko_error_handler)
         application.state.settings = self.settings
         application.state.auth = self.auth
+        application.state.iiko_cache = create_iiko_cache()
         store = self.store
 
         async def session_override():
@@ -1408,6 +1412,56 @@ class PaymentSumTests(unittest.IsolatedAsyncioTestCase):
         assert refund is not None
         self.assertEqual(refund["payment_id"], PAYMENT)
         self.assertEqual(refund["amount"], {"value": "500.00", "currency": "RUB"})
+
+
+class PaidCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_paid_fulfill_reuses_cached_organization(self) -> None:
+        first_stand = _Stand(yoo_status="succeeded")
+        second_stand = _Stand(yoo_status="succeeded")
+        second_stand.iiko = first_stand.iiko
+        first = first_stand.add_online_order()
+        second = second_stand.add_online_order()
+        cache = create_iiko_cache()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(first_stand.iiko)) as iiko_client:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(first_stand.yoo)) as yoo_client:
+                await fulfill_paid_order(
+                    MemorySession(first_stand.store),  # type: ignore[arg-type]
+                    first,
+                    settings=first_stand.settings,
+                    iiko_client=iiko_client,
+                    yookassa_client=yoo_client,
+                    auth=first_stand.auth,  # type: ignore[arg-type]
+                    cache=cache,
+                )
+                organizations = first_stand.iiko.paths().count("/api/1/organizations")
+                stops = first_stand.iiko.paths().count("/api/1/stop_lists")
+            async with httpx.AsyncClient(transport=httpx.MockTransport(second_stand.yoo)) as yoo_client:
+                await fulfill_paid_order(
+                    MemorySession(second_stand.store),  # type: ignore[arg-type]
+                    second,
+                    settings=second_stand.settings,
+                    iiko_client=iiko_client,
+                    yookassa_client=yoo_client,
+                    auth=second_stand.auth,  # type: ignore[arg-type]
+                    cache=cache,
+                )
+
+        self.assertEqual(first.correlation_id, CORR)
+        self.assertEqual(second.correlation_id, CORR)
+        self.assertEqual(organizations, 1)
+        self.assertEqual(first_stand.iiko.paths().count("/api/1/organizations"), 1)
+        self.assertEqual(
+            first_stand.iiko.bodies("/api/1/organizations"),
+            [{"returnAdditionalInfo": True}],
+        )
+        self.assertEqual(first_stand.iiko.paths().count("/api/1/stop_lists"), stops)
+        self.assertEqual(first_stand.iiko.paths().count("/api/1/payment_types"), 2)
+        self.assertEqual(len(first_stand.iiko.bodies(_CREATE)), 2)
+        created = first_stand.iiko.bodies(_CREATE)[1]
+        assert created is not None
+        self.assertEqual(created["organizationId"], ORG)
+        self.assertNotIn("checkStopList", created)
+        self.assertNotIn("terminalGroupId", created)
 
 
 if __name__ == "__main__":
