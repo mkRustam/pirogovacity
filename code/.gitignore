@@ -1,0 +1,24 @@
+# Secrets. Keep the example file.
+.env
+.env.*
+!.env.example
+
+# Local Python env and bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local logs
+*.log
