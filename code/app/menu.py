@@ -60,6 +60,7 @@ class Category(BaseModel):
 
     id: str
     name: str
+    image_url: str | None = None
     items: list[Dish]
 
 
@@ -95,6 +96,7 @@ def to_guest_menu(payload: dict, stop_items: list[dict] | None = None) -> GuestM
 
     ``id`` and ``name`` must be present strings. Groups, items, and sizes
     with ``isHidden`` true are skipped. Every remaining size is returned.
+    A category ``image_url`` is ``itemsGroups[].buttonImageUrl``.
     ``isDefault`` is false when absent. The dish ``measure_unit`` is the
     nomenclature unit from ``products[].measureUnit`` (for example ``порц``).
     A size ``measure_unit`` is ``measureUnitType`` when iiko sends one of
@@ -169,7 +171,12 @@ def _category(
         for item in _object_list(group.get("items"), "items")
         if not _is_hidden(item)
     ]
-    return Category(id=group_id, name=group_name, items=items)
+    return Category(
+        id=group_id,
+        name=group_name,
+        image_url=_optional_str(group.get("buttonImageUrl"), "buttonImageUrl"),
+        items=items,
+    )
 
 
 def _dish(

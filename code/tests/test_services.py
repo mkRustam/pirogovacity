@@ -164,6 +164,7 @@ class ServiceRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["id"], GYRO)
         self.assertEqual(body["name"], "Гиро")
         self.assertEqual(body["categories"][0]["name"], "Гиро")
+        self.assertIsNone(body["categories"][0]["image_url"])
         self.assertEqual(body["categories"][0]["items"][0]["name"], "Классический гиро")
         self.assertIn("/api/menu/v3/by_id", api.iiko.paths())
         self.assertIn("/api/1/stop_lists", api.iiko.paths())
