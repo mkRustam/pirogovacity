@@ -15,23 +15,27 @@ class PlaceHours(BaseModel):
 
 
 class PlaceView(BaseModel):
-    """The current place: name, address, and whether it is open."""
+    """The current place: name, address, coordinates, and whether it is open."""
 
     name: str | None
     address: str | None
     address_format_type: str | None
+    latitude: float | None
+    longitude: float | None
     open: bool
     hours: PlaceHours | None
     slots: list[str]
 
 
 class PickupPointView(BaseModel):
-    """One pickup point: organization name and restaurant address."""
+    """One pickup point: organization name, restaurant address, and coordinates."""
 
     id: str
     name: str | None
     address: str | None
     address_format_type: str | None
+    latitude: float | None
+    longitude: float | None
 
 
 class PickupPointsView(BaseModel):

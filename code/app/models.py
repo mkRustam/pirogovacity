@@ -59,7 +59,10 @@ class User(Base):
 
 
 class AuthCall(Base):
-    """One phone confirmation attempt. A correct code sets ``consumed_at``."""
+    """One phone confirmation attempt. A correct code sets ``consumed_at``.
+
+    ``method`` is the guest challenge. ``provider`` stays on the server.
+    """
 
     __tablename__ = "auth_calls"
 
@@ -71,6 +74,8 @@ class AuthCall(Base):
     )
     phone: Mapped[str] = mapped_column(String(32), nullable=False)
     code_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    method: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

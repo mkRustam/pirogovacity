@@ -48,6 +48,8 @@ def upgrade() -> None:
         ),
         sa.Column("phone", sa.String(length=32), nullable=False),
         sa.Column("code_hash", sa.Text(), nullable=False),
+        sa.Column("method", sa.String(length=32), nullable=False),
+        sa.Column("provider", sa.String(length=32), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("attempts", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("consumed_at", sa.DateTime(timezone=True), nullable=True),

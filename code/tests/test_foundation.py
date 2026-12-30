@@ -91,6 +91,8 @@ class SchemaTests(unittest.TestCase):
                 "id": False,
                 "phone": False,
                 "code_hash": False,
+                "method": False,
+                "provider": False,
                 "expires_at": False,
                 "attempts": False,
                 "consumed_at": True,
@@ -265,6 +267,8 @@ class SchemaTests(unittest.TestCase):
         names = {column.name for column in AuthCall.__table__.columns}
         self.assertNotIn("code", names)
         self.assertIn("code_hash", names)
+        self.assertIn("method", names)
+        self.assertIn("provider", names)
 
 
 class TokenTests(unittest.TestCase):

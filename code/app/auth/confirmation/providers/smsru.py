@@ -1,4 +1,4 @@
-"""SMS.ru Flash Call client.
+"""SMS.ru Flash Call provider.
 
 The documented call is ``POST https://sms.ru/code/call`` with form fields
 ``phone``, ``ip``, and ``api_id``. The response field ``code`` is the last
@@ -12,12 +12,10 @@ from typing import Any
 
 import httpx
 
+from app.auth.confirmation.errors import ConfirmationError
+
 FLASH_CALL_URL = "https://sms.ru/code/call"
 _TIMEOUT_SECONDS = 30.0
-
-
-class FlashCallError(Exception):
-    """SMS.ru did not return a four-digit Flash Call code."""
 
 
 def caller_ip(host: str | None) -> str:
@@ -35,6 +33,27 @@ def caller_ip(host: str | None) -> str:
     if not address.is_global:
         return "-1"
     return str(address)
+
+
+class SmsRuFlashCallProvider:
+    """SMS.ru implementation of Flash Call."""
+
+    name = "smsru"
+
+    def __init__(self, client: httpx.AsyncClient | None, *, api_id: str) -> None:
+        self._client = client
+        self._api_id = api_id
+
+    async def start_flash_call(self, phone: str, *, client_host: str | None) -> str:
+        """Ask SMS.ru to call ``phone`` and return the four-digit code."""
+        if self._client is None:
+            raise ConfirmationError("confirmation failed")
+        return await request_flash_call(
+            self._client,
+            api_id=self._api_id,
+            phone=phone.removeprefix("+"),
+            ip=caller_ip(client_host),
+        )
 
 
 async def request_flash_call(
@@ -55,14 +74,14 @@ async def request_flash_call(
         response.raise_for_status()
         payload: Any = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise FlashCallError("flash call failed") from exc
+        raise ConfirmationError("confirmation failed") from exc
     if not isinstance(payload, dict) or payload.get("status") != "OK":
-        raise FlashCallError("flash call failed")
+        raise ConfirmationError("confirmation failed")
     code = payload.get("code")
     if isinstance(code, int) and not isinstance(code, bool):
         code = str(code)
     if isinstance(code, str):
         code = code.strip()
     if not isinstance(code, str) or re.fullmatch(r"\d{4}", code) is None:
-        raise FlashCallError("flash call failed")
+        raise ConfirmationError("confirmation failed")
     return code

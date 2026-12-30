@@ -62,7 +62,7 @@ async def load_place(
     settings: Settings,
     cache: IikoCache | None = None,
 ) -> PlaceView:
-    """Name, address, open flag, hours, and slots of the selected organization."""
+    """Name, address, coordinates, open flag, hours, and slots of the selected organization."""
     body = await _load_organizations(client, token, settings, cache)
     organization = _organization_record(body, token, settings)
     organization_id = _record_id(organization, body, token, settings)
@@ -104,6 +104,20 @@ async def load_place(
             token,
             settings,
         ),
+        latitude=_optional_float(
+            organization.get("latitude"),
+            _ORGANIZATIONS,
+            body,
+            token,
+            settings,
+        ),
+        longitude=_optional_float(
+            organization.get("longitude"),
+            _ORGANIZATIONS,
+            body,
+            token,
+            settings,
+        ),
         open=is_open(interval, moment),
         hours=place_hours,
         slots=slots(interval, moment),
@@ -118,7 +132,8 @@ async def load_pickup_points(
 ) -> PickupPointsView:
     """Every iiko organization as a pickup point.
 
-    The address is ``restaurantAddress``. Terminal group address is not used.
+    The address is ``restaurantAddress``. Coordinates are the organization
+    ``latitude`` and ``longitude``. Terminal group address is not used.
     The list is returned even when iiko has one organization.
     """
     body = await _load_organizations(client, token, settings, cache)
@@ -147,6 +162,20 @@ async def load_pickup_points(
                 ),
                 address_format_type=_optional_str(
                     item.get("addressFormatType"),
+                    _ORGANIZATIONS,
+                    body,
+                    token,
+                    settings,
+                ),
+                latitude=_optional_float(
+                    item.get("latitude"),
+                    _ORGANIZATIONS,
+                    body,
+                    token,
+                    settings,
+                ),
+                longitude=_optional_float(
+                    item.get("longitude"),
                     _ORGANIZATIONS,
                     body,
                     token,
@@ -547,6 +576,20 @@ def _optional_str(
     if not isinstance(value, str):
         raise _invalid(path, body, token, settings)
     return value
+
+
+def _optional_float(
+    value: object,
+    path: str,
+    body: dict[str, Any],
+    token: str,
+    settings: Settings,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid(path, body, token, settings)
+    return float(value)
 
 
 def _configured(value: str | None) -> str | None:

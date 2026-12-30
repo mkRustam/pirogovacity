@@ -96,6 +96,8 @@ def _organization(address_format: str = "Legacy") -> dict:
                 "name": "Пирогова City",
                 "restaurantAddress": "Махачкала, ул. Пример, 1",
                 "addressFormatType": address_format,
+                "latitude": 42.98,
+                "longitude": 47.50,
             }
         ],
     }
@@ -411,6 +413,8 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["name"], "Пирогова City")
         self.assertEqual(body["address"], "Махачкала, ул. Пример, 1")
         self.assertEqual(body["address_format_type"], "Legacy")
+        self.assertEqual(body["latitude"], 42.98)
+        self.assertEqual(body["longitude"], 47.50)
         self.assertTrue(body["open"])
         self.assertEqual(body["hours"], {"from_minutes": 600, "to_minutes": 1380})
         self.assertEqual(body["slots"][0], "2026-12-17 10:00:00.000")
@@ -425,6 +429,57 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
             [{"organizationIds": [ORG]}],
         )
         self.assertFalse(any("business_hours" in path for path, _ in iiko.calls))
+
+    async def test_place_returns_zero_coordinates_from_iiko(self) -> None:
+        organization = _organization()
+        organization["organizations"][0]["latitude"] = 0.0
+        organization["organizations"][0]["longitude"] = 0.0
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": organization,
+                "/api/1/delivery_restrictions": _restrictions(),
+            }
+        )
+        with patch("app.place.service.moscow_now", return_value=THURSDAY):
+            response = await _Api(iiko).request("GET", "/place")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["latitude"], 0.0)
+        self.assertEqual(body["longitude"], 0.0)
+
+    async def test_place_coordinates_are_null_when_iiko_omits_them(self) -> None:
+        organization = _organization()
+        del organization["organizations"][0]["latitude"]
+        del organization["organizations"][0]["longitude"]
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": organization,
+                "/api/1/delivery_restrictions": _restrictions(),
+            }
+        )
+        with patch("app.place.service.moscow_now", return_value=THURSDAY):
+            response = await _Api(iiko).request("GET", "/place")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsNone(body["latitude"])
+        self.assertIsNone(body["longitude"])
+
+    async def test_invalid_place_coordinates_are_502(self) -> None:
+        organization = _organization()
+        organization["organizations"][0]["latitude"] = "42.98"
+        iiko = _Iiko(
+            {
+                "/api/1/organizations": organization,
+                "/api/1/delivery_restrictions": _restrictions(),
+            }
+        )
+        response = await _Api(iiko).request("GET", "/place")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["correlation_id"], "corr-org")
+        self.assertIn("/api/1/organizations", response.json()["message"])
 
     async def test_place_is_closed_at_the_end_minute(self) -> None:
         iiko = _Iiko(
@@ -711,6 +766,8 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
                         "name": "Пирогова City",
                         "address": "Махачкала, ул. Пример, 1",
                         "address_format_type": "Legacy",
+                        "latitude": 42.98,
+                        "longitude": 47.50,
                     }
                 ]
             },
@@ -752,6 +809,42 @@ class PlaceRouteTests(unittest.IsolatedAsyncioTestCase):
             [ORG, other],
         )
         self.assertEqual(response.json()["points"][1]["address"], "Махачкала, ул. Другая, 2")
+        self.assertIsNone(response.json()["points"][1]["latitude"])
+        self.assertIsNone(response.json()["points"][1]["longitude"])
+
+    async def test_pickup_points_return_zero_coordinates_from_iiko(self) -> None:
+        organization = _organization()
+        organization["organizations"][0]["latitude"] = 0.0
+        organization["organizations"][0]["longitude"] = 0.0
+        iiko = _Iiko({"/api/1/organizations": organization})
+        response = await _Api(iiko).request("GET", "/place/pickup-points")
+
+        self.assertEqual(response.status_code, 200)
+        point = response.json()["points"][0]
+        self.assertEqual(point["latitude"], 0.0)
+        self.assertEqual(point["longitude"], 0.0)
+
+    async def test_pickup_points_coordinates_are_null_when_iiko_omits_them(self) -> None:
+        organization = _organization()
+        del organization["organizations"][0]["latitude"]
+        del organization["organizations"][0]["longitude"]
+        iiko = _Iiko({"/api/1/organizations": organization})
+        response = await _Api(iiko).request("GET", "/place/pickup-points")
+
+        self.assertEqual(response.status_code, 200)
+        point = response.json()["points"][0]
+        self.assertIsNone(point["latitude"])
+        self.assertIsNone(point["longitude"])
+
+    async def test_invalid_pickup_point_coordinates_are_502(self) -> None:
+        organization = _organization()
+        organization["organizations"][0]["latitude"] = "42.98"
+        iiko = _Iiko({"/api/1/organizations": organization})
+        response = await _Api(iiko).request("GET", "/place/pickup-points")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["correlation_id"], "corr-org")
+        self.assertIn("/api/1/organizations", response.json()["message"])
 
     async def test_payment_types_are_checkout_methods(self) -> None:
         iiko = _Iiko({})

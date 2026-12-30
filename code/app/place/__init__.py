@@ -20,7 +20,7 @@ router = APIRouter(prefix="/place", tags=["place"])
 
 @router.get("", response_model=PlaceView)
 async def get_place(request: Request) -> PlaceView:
-    """Name, address, opening hours, and 30-minute slots."""
+    """Name, address, coordinates, opening hours, and 30-minute slots."""
     from app.main import _load_iiko, app_iiko_cache
 
     settings: Settings = request.app.state.settings
@@ -40,7 +40,7 @@ async def get_place(request: Request) -> PlaceView:
 
 @router.get("/pickup-points", response_model=PickupPointsView)
 async def get_pickup_points(request: Request) -> PickupPointsView:
-    """Pickup points: organization name and restaurant address."""
+    """Pickup points: organization name, restaurant address, and coordinates."""
     from app.main import _load_iiko, app_iiko_cache
 
     settings: Settings = request.app.state.settings

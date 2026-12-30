@@ -1,4 +1,4 @@
-"""Phone sign-in. The database is in memory; SMS.ru is a mocked httpx client."""
+"""Phone sign-in. The database is in memory; delivery HTTP is mocked."""
 
 import hashlib
 import hmac
@@ -13,7 +13,11 @@ from fastapi import FastAPI
 from sqlalchemy.dialects import postgresql
 
 from app.auth import router as auth_router
-from app.auth.smsru import FLASH_CALL_URL
+from app.auth.confirmation.factory import build_confirmation_service
+from app.auth.confirmation.providers.smsru import FLASH_CALL_URL, SmsRuFlashCallProvider
+from app.auth.confirmation.selector import ConfiguredSelector
+from app.auth.confirmation.service import ConfirmationService
+from app.auth.confirmation.types import ConfirmationMethod, Offer
 from app.auth.store import SessionAuthRepository
 from app.config import Settings
 from app.models import AuthCall, User
@@ -22,6 +26,7 @@ from app.tokens import user_id_from_access_token
 _SECRET = "test-jwt-secret-with-32-bytes-ok"
 _PHONE = "+79991234567"
 _SMS_KEY = "test-smsru-api-id"
+_CALL_OK = {"phone": _PHONE, "method": "flash_call", "code_length": 4}
 
 
 def _settings(api_id: str) -> Settings:
@@ -83,6 +88,8 @@ def _call_state(row: AuthCall) -> dict[str, object]:
         "id": row.id,
         "phone": row.phone,
         "code_hash": row.code_hash,
+        "method": row.method,
+        "provider": row.provider,
         "expires_at": row.expires_at,
         "attempts": row.attempts,
         "consumed_at": row.consumed_at,
@@ -122,6 +129,21 @@ class _RecordingSession:
         return self.next_scalar
 
 
+class _FakeFlashCallProvider:
+    """Stand-in used to prove the route does not depend on one delivery service."""
+
+    name = "fake"
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        self.phones: list[str] = []
+
+    async def start_flash_call(self, phone: str, *, client_host: str | None) -> str:
+        del client_host
+        self.phones.append(phone)
+        return self.code
+
+
 class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_key_accepts_fixed_code_0000_and_stores_only_the_hash(self) -> None:
         seen: list[httpx.Request] = []
@@ -133,8 +155,11 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         async with _client("", handler) as (client, memory):
             requested = await client.post("/auth/call", json={"phone": "8 (999) 123-45-67"})
             self.assertEqual(requested.status_code, 200)
-            self.assertEqual(requested.json(), {"phone": _PHONE})
+            self.assertEqual(requested.json(), _CALL_OK)
             self.assertNotIn("0000", requested.text)
+            self.assertNotIn("smsru", requested.text)
+            self.assertNotIn("stand", requested.text)
+            self.assertNotIn("provider", requested.json())
             confirmed = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
 
         self.assertEqual(seen, [])
@@ -142,12 +167,14 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(memory.calls), 1)
         self.assertEqual(memory.calls[0].phone, _PHONE)
         self.assertEqual(memory.calls[0].code_hash, _digest("0000"))
+        self.assertEqual(memory.calls[0].method, "flash_call")
+        self.assertEqual(memory.calls[0].provider, "stand")
         self.assertNotEqual(memory.calls[0].code_hash, "0000")
         self.assertEqual(memory.calls[0].expires_at - memory.calls[0].created_at, timedelta(minutes=10))
         self.assertIsNotNone(memory.calls[0].consumed_at)
 
     async def test_wrong_code_is_401_and_does_not_create_a_user(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             self.assertEqual((await client.post("/auth/call", json={"phone": _PHONE})).status_code, 200)
             rejected = await client.post("/auth/code", json={"phone": _PHONE, "code": "1111"})
 
@@ -158,7 +185,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(memory.commits, 2)
 
     async def test_third_wrong_code_invalidates_a_later_correct_code(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             self.assertEqual((await client.post("/auth/call", json={"phone": _PHONE})).status_code, 200)
             for _ in range(3):
                 rejected = await client.post("/auth/code", json={"phone": _PHONE, "code": "1111"})
@@ -171,7 +198,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(memory.calls[0].consumed_at)
 
     async def test_correct_code_still_works_after_two_failures(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             await client.post("/auth/call", json={"phone": _PHONE})
             await client.post("/auth/code", json={"phone": _PHONE, "code": "1111"})
             await client.post("/auth/code", json={"phone": _PHONE, "code": "1111"})
@@ -182,7 +209,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(memory.calls[0].attempts, 2)
 
     async def test_expired_code_is_401_and_does_not_create_a_user(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             self.assertEqual((await client.post("/auth/call", json={"phone": _PHONE})).status_code, 200)
             memory.calls[0].expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
             rejected = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
@@ -193,7 +220,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(memory.calls[0].consumed_at)
 
     async def test_consumed_code_cannot_be_reused(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             await client.post("/auth/call", json={"phone": _PHONE})
             first = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
             second = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
@@ -204,7 +231,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(memory.calls[0].consumed_at)
 
     async def test_success_creates_a_guest_and_returns_a_seven_day_jwt(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             await client.post("/auth/call", json={"phone": _PHONE})
             accepted = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
 
@@ -224,7 +251,7 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_finds_the_existing_guest(self) -> None:
         guest_id = uuid.uuid4()
-        async with _client("", _unused_sms) as (client, memory):
+        async with _client("", _unused_delivery) as (client, memory):
             memory.users.append(
                 User(
                     id=guest_id,
@@ -264,11 +291,80 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         async with _client(_SMS_KEY, handler, client_host="8.8.8.8") as (client, memory):
             requested = await client.post("/auth/call", json={"phone": _PHONE})
             self.assertEqual(requested.status_code, 200)
+            self.assertEqual(requested.json(), _CALL_OK)
             self.assertNotIn("1435", requested.text)
             self.assertNotIn(_SMS_KEY, requested.text)
+            self.assertNotIn("smsru", requested.text)
             wrong = await client.post("/auth/code", json={"phone": _PHONE, "code": "0000"})
             accepted = await client.post("/auth/code", json={"phone": _PHONE, "code": "1435"})
 
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(memory.calls[0].code_hash, _digest("1435"))
+        self.assertEqual(memory.calls[0].method, "flash_call")
+        self.assertEqual(memory.calls[0].provider, "smsru")
+        self.assertEqual(len(memory.users), 1)
+
+    async def test_delivery_failure_does_not_store_a_code(self) -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"status": "ERROR", "status_text": "denied"})
+
+        async with _client(_SMS_KEY, handler) as (client, memory):
+            response = await client.post("/auth/call", json={"phone": _PHONE})
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["detail"], "confirmation failed")
+        self.assertNotIn("denied", response.text)
+        self.assertEqual(memory.calls, [])
+        self.assertEqual(memory.users, [])
+
+    async def test_malformed_phone_or_code_is_422(self) -> None:
+        async with _client("", _unused_delivery) as (client, memory):
+            phone = await client.post("/auth/call", json={"phone": "123"})
+            await client.post("/auth/call", json={"phone": _PHONE})
+            code = await client.post("/auth/code", json={"phone": _PHONE, "code": "12"})
+
+        self.assertEqual(phone.status_code, 422)
+        self.assertEqual(code.status_code, 422)
+        self.assertEqual(memory.users, [])
+        self.assertEqual(memory.calls[0].attempts, 0)
+
+    async def test_route_accepts_a_provider_other_than_smsru(self) -> None:
+        fake = _FakeFlashCallProvider("2468")
+        service = ConfirmationService(
+            settings=_settings(""),
+            selector=ConfiguredSelector(
+                Offer(method=ConfirmationMethod.FLASH_CALL, provider=fake.name)
+            ),
+            flash_call_providers={fake.name: fake},
+        )
+        async with _client("", _unused_delivery, confirmation=service) as (client, memory):
+            requested = await client.post("/auth/call", json={"phone": _PHONE})
+            accepted = await client.post("/auth/code", json={"phone": _PHONE, "code": "2468"})
+
+        self.assertEqual(requested.status_code, 200)
+        self.assertEqual(requested.json(), _CALL_OK)
+        self.assertNotIn("fake", requested.text)
+        self.assertEqual(fake.phones, [_PHONE])
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(memory.calls[0].provider, "fake")
+        self.assertEqual(memory.calls[0].code_hash, _digest("2468"))
+
+
+class SmsRuProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_flash_call_posts_documented_form_and_returns_the_code(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"status": "OK", "code": "1435"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = SmsRuFlashCallProvider(client, api_id=_SMS_KEY)
+            code = await provider.start_flash_call(_PHONE, client_host="8.8.8.8")
+
+        self.assertEqual(code, "1435")
         self.assertEqual(len(seen), 1)
         sent = seen[0]
         self.assertEqual(sent.method, "POST")
@@ -279,10 +375,6 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(form["phone"], ["79991234567"])
         self.assertEqual(form["api_id"], [_SMS_KEY])
         self.assertEqual(form["ip"], ["8.8.8.8"])
-        self.assertEqual(wrong.status_code, 401)
-        self.assertEqual(accepted.status_code, 200)
-        self.assertEqual(memory.calls[0].code_hash, _digest("1435"))
-        self.assertEqual(len(memory.users), 1)
 
     async def test_local_peer_sends_documented_fallback_ip(self) -> None:
         seen: list[httpx.Request] = []
@@ -291,36 +383,12 @@ class AuthHttpTests(unittest.IsolatedAsyncioTestCase):
             seen.append(request)
             return httpx.Response(200, json={"status": "OK", "code": "1435"})
 
-        async with _client(_SMS_KEY, handler) as (client, _memory):
-            response = await client.post("/auth/call", json={"phone": _PHONE})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = SmsRuFlashCallProvider(client, api_id=_SMS_KEY)
+            await provider.start_flash_call(_PHONE, client_host="127.0.0.1")
 
-        self.assertEqual(response.status_code, 200)
         form = parse_qs(seen[0].content.decode())
         self.assertEqual(form["ip"], ["-1"])
-
-    async def test_sms_failure_does_not_store_a_code(self) -> None:
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"status": "ERROR", "status_text": "denied"})
-
-        async with _client(_SMS_KEY, handler) as (client, memory):
-            response = await client.post("/auth/call", json={"phone": _PHONE})
-
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json()["detail"], "flash call failed")
-        self.assertNotIn("denied", response.text)
-        self.assertEqual(memory.calls, [])
-        self.assertEqual(memory.users, [])
-
-    async def test_malformed_phone_or_code_is_422(self) -> None:
-        async with _client("", _unused_sms) as (client, memory):
-            phone = await client.post("/auth/call", json={"phone": "123"})
-            await client.post("/auth/call", json={"phone": _PHONE})
-            code = await client.post("/auth/code", json={"phone": _PHONE, "code": "12"})
-
-        self.assertEqual(phone.status_code, 422)
-        self.assertEqual(code.status_code, 422)
-        self.assertEqual(memory.users, [])
-        self.assertEqual(memory.calls[0].attempts, 0)
 
 
 class RepositoryTests(unittest.IsolatedAsyncioTestCase):
@@ -331,6 +399,8 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
             id=uuid.uuid4(),
             phone=_PHONE,
             code_hash=_digest("0000"),
+            method="flash_call",
+            provider="stand",
             expires_at=datetime.now(timezone.utc),
             attempts=0,
             created_at=datetime.now(timezone.utc),
@@ -368,8 +438,19 @@ class RouteTableTests(unittest.TestCase):
         self.assertIn((("POST",), "/auth/code"), found)
 
 
-def _unused_sms(_request: httpx.Request) -> httpx.Response:
-    raise AssertionError("sms.ru was called")
+class RouteSourceTests(unittest.TestCase):
+    def test_routes_do_not_import_a_delivery_service(self) -> None:
+        from pathlib import Path
+
+        source = Path(__file__).resolve().parents[1] / "app" / "auth" / "routes.py"
+        text = source.read_text()
+        self.assertNotIn("smsru", text)
+        self.assertNotIn("SMSRU_API_ID", text)
+        self.assertNotIn("sms.ru", text)
+
+
+def _unused_delivery(_request: httpx.Request) -> httpx.Response:
+    raise AssertionError("a delivery service was called")
 
 
 class _Client:
@@ -378,24 +459,28 @@ class _Client:
         api_id: str,
         handler: object,
         client_host: str = "127.0.0.1",
+        confirmation: ConfirmationService | None = None,
     ) -> None:
         self.api_id = api_id
         self.handler = handler
         self.client_host = client_host
+        self.confirmation = confirmation
         self.memory = MemoryAuthRepository()
-        self._sms: httpx.AsyncClient | None = None
+        self._delivery: httpx.AsyncClient | None = None
         self._api: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> tuple[httpx.AsyncClient, MemoryAuthRepository]:
         from app.auth.store import get_repository
 
-        self._sms = httpx.AsyncClient(
-            transport=httpx.MockTransport(self.handler),
-            base_url="https://api-ru.iiko.services",
-        )
+        self._delivery = httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
         application = FastAPI()
-        application.state.settings = _settings(self.api_id)
-        application.state.http_client = self._sms
+        settings = _settings(self.api_id)
+        application.state.settings = settings
+        application.state.confirmation_client = self._delivery
+        application.state.confirmation = self.confirmation or build_confirmation_service(
+            settings,
+            self._delivery,
+        )
         application.include_router(auth_router)
         memory = self.memory
 
@@ -416,12 +501,17 @@ class _Client:
     async def __aexit__(self, *_exc: object) -> None:
         if self._api is not None:
             await self._api.aclose()
-        if self._sms is not None:
-            await self._sms.aclose()
+        if self._delivery is not None:
+            await self._delivery.aclose()
 
 
-def _client(api_id: str, handler: object, client_host: str = "127.0.0.1") -> _Client:
-    return _Client(api_id, handler, client_host)
+def _client(
+    api_id: str,
+    handler: object,
+    client_host: str = "127.0.0.1",
+    confirmation: ConfirmationService | None = None,
+) -> _Client:
+    return _Client(api_id, handler, client_host, confirmation)
 
 
 if __name__ == "__main__":

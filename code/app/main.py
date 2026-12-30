@@ -1,9 +1,10 @@
 """Guest HTTP API.
 
-Settings, the async database engine, the iiko HTTP client, and the iiko
-cache are created when the process starts, not when this module is
-imported. ``app.state`` holds ``settings``, ``http_client``, ``auth``,
-``engine``, ``session_factory``, and ``iiko_cache``.
+Settings, the async database engine, the iiko HTTP client, the
+confirmation HTTP client, and the iiko cache are created when the process
+starts, not when this module is imported. ``app.state`` holds
+``settings``, ``http_client``, ``confirmation_client``, ``confirmation``,
+``auth``, ``engine``, ``session_factory``, and ``iiko_cache``.
 """
 
 import asyncio
@@ -18,6 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from app.auth import router as auth_router
+from app.auth.confirmation import build_confirmation_service
 from app.config import Settings, get_settings
 from app.db import make_engine, make_session_factory
 from app.iiko.auth import IikoAuth
@@ -90,12 +92,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timeout=_TIMEOUT_SECONDS,
     )
     yookassa_client = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS)
+    confirmation_client = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS)
     timeout_task: asyncio.Task[None] | None = None
     try:
         engine = make_engine(settings.DATABASE_URL)
         app.state.settings = settings
         app.state.http_client = client
         app.state.yookassa_client = yookassa_client
+        app.state.confirmation_client = confirmation_client
+        app.state.confirmation = build_confirmation_service(settings, confirmation_client)
         app.state.auth = IikoAuth(client, settings)
         app.state.engine = engine
         app.state.session_factory = make_session_factory(engine)
@@ -116,9 +121,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             try:
                 await yookassa_client.aclose()
             finally:
-                engine = getattr(app.state, "engine", None)
-                if engine is not None:
-                    await engine.dispose()
+                try:
+                    await confirmation_client.aclose()
+                finally:
+                    engine = getattr(app.state, "engine", None)
+                    if engine is not None:
+                        await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
