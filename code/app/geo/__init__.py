@@ -1,16 +1,12 @@
 """Guest DaData proxy. Included at ``/geo``.
 
-Both methods require a guest JWT. The DaData API key stays on the server.
+Both methods are public guest routes. The DaData API key stays on the server.
 """
 
-from typing import Annotated
-
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.deps import get_current_user
 from app.geo.dadata import reverse_geocode, suggest_address
-from app.models import User
 
 router = APIRouter(prefix="/geo", tags=["geo"])
 
@@ -57,7 +53,6 @@ def _list(items: list[dict[str, object]]) -> GeoAddressList:
 async def reverse(
     body: ReverseIn,
     request: Request,
-    _user: Annotated[User, Depends(get_current_user)],
 ) -> GeoAddressList:
     """Ask DaData for the house nearest to the pin."""
     items = await reverse_geocode(
@@ -73,7 +68,6 @@ async def reverse(
 async def suggest(
     body: SuggestIn,
     request: Request,
-    _user: Annotated[User, Depends(get_current_user)],
 ) -> GeoAddressList:
     """Ask DaData for Makhachkala address suggestions."""
     query = body.query.strip()

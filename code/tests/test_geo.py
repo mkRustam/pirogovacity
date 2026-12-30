@@ -141,14 +141,14 @@ class GeoRouteTests(unittest.IsolatedAsyncioTestCase):
             base_url="http://test",
         )
 
-    async def test_reverse_without_token_is_401(self) -> None:
+    async def test_reverse_without_token_is_allowed(self) -> None:
         async with await self._client(self._app()) as client:
             response = await client.post(
                 "/geo/reverse",
                 json={"latitude": 42.97, "longitude": 47.50},
             )
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(self.requests, [])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.requests), 1)
 
     async def test_reverse_sends_radius_50_and_count_1(self) -> None:
         async with await self._client(self._app()) as client:
