@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from app.auth import router as auth_router
+from app.geo import router as geo_router
 from app.auth.confirmation import build_confirmation_service
 from app.config import Settings, get_settings
 from app.db import make_engine, make_session_factory
@@ -93,6 +94,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     yookassa_client = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS)
     confirmation_client = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS)
+    dadata_client = httpx.AsyncClient(
+        base_url="https://suggestions.dadata.ru",
+        timeout=_TIMEOUT_SECONDS,
+    )
     timeout_task: asyncio.Task[None] | None = None
     try:
         engine = make_engine(settings.DATABASE_URL)
@@ -100,6 +105,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.http_client = client
         app.state.yookassa_client = yookassa_client
         app.state.confirmation_client = confirmation_client
+        app.state.dadata_client = dadata_client
         app.state.confirmation = build_confirmation_service(settings, confirmation_client)
         app.state.auth = IikoAuth(client, settings)
         app.state.engine = engine
@@ -124,13 +130,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     await confirmation_client.aclose()
                 finally:
-                    engine = getattr(app.state, "engine", None)
-                    if engine is not None:
-                        await engine.dispose()
+                    try:
+                        await dadata_client.aclose()
+                    finally:
+                        engine = getattr(app.state, "engine", None)
+                        if engine is not None:
+                            await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(place_router)
+app.include_router(geo_router)
 app.include_router(auth_router)
 app.include_router(profile_router)
 app.include_router(addresses_router)

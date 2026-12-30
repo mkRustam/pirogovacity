@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     YOOKASSA_SECRET_KEY: str = ""
     YOOKASSA_RETURN_URL: str = ""
     IIKO_ONLINE_PAYMENT_TYPE_ID: str = ""
+    DADATA_API_KEY: str = ""
+    DADATA_SECRET_KEY: str = ""
 
     @field_validator("DATABASE_URL")
     @classmethod
@@ -68,6 +70,8 @@ class Settings(BaseSettings):
         "YOOKASSA_SECRET_KEY",
         "YOOKASSA_RETURN_URL",
         "IIKO_ONLINE_PAYMENT_TYPE_ID",
+        "DADATA_API_KEY",
+        "DADATA_SECRET_KEY",
     )
     @classmethod
     def _optional_payment_setting(cls, value: str) -> str:
