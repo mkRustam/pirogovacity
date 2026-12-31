@@ -34,6 +34,7 @@ from app.iiko.cache import KEY_ORGANIZATIONS, TTL_DICTIONARY_SECONDS, IikoCache
 from app.iiko.catalog import _select_organization, fetch_menus
 from app.iiko.errors import IikoError
 from app.iiko.transport import correlation_id, post
+from app.me.addresses import AddressIn
 from app.models import Order, OrderItem, Payment, SubmitState, User
 from app.orders.create import (
     CreateOrder,
@@ -440,7 +441,19 @@ def _paid_create_body(
     checkout = CreateOrder(
         payment="online",
         fulfillment=order.fulfillment,
-        address_id=None if order.fulfillment != "delivery" else UUID(int=0),
+        address=None
+        if address is None
+        else AddressIn(
+            title=address.title,
+            street=address.street,
+            house=address.house,
+            apartment=address.apartment,
+            entrance=address.entrance,
+            floor=address.floor,
+            intercom=address.intercom,
+            latitude=address.latitude,
+            longitude=address.longitude,
+        ),
         items=[
             OrderLineIn(
                 service_id=item.service_id,
@@ -458,7 +471,7 @@ def _paid_create_body(
         order.id,
         user,
         checkout,
-        address,  # type: ignore[arg-type]
+        checkout.address,
         lines,  # type: ignore[arg-type]
     )
     order_body = request["order"]

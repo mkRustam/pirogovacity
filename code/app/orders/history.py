@@ -13,7 +13,9 @@ The phone is the current guest's phone. Each row's label starts from
 ``guest_status``. A local
 online order keeps «Оплачен» while iiko is still ``Unconfirmed``,
 ``WaitCooking``, or ``ReadyForCooking``. A cancelled online order that
-never reached iiko is added from the local database. There is no repeat
+never reached iiko is added from the local database. A local
+``submit_state=failed`` order is added the same way and labelled
+«Отменён». There is no repeat
 endpoint: the client builds a cart and calls ``POST /me/orders``.
 
 ``app.main._load_iiko`` is imported inside the handler. ``app.main`` imports
@@ -26,7 +28,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import get_current_user, get_session
@@ -37,7 +39,7 @@ from app.iiko.cache import (
     IikoCache,
 )
 from app.iiko.errors import IikoError
-from app.models import Order, OrderItem, Payment, User
+from app.models import Order, OrderItem, Payment, SubmitState, User
 from app.orders.status import guest_status, online_guest_status
 from app.place.hours import MOSCOW, as_moscow, moscow_now
 
@@ -55,6 +57,7 @@ _FULFILLMENT = {
     "DeliveryByClient": "pickup",
     "DeliveryByCourier": "delivery",
 }
+_NETWORK_ERROR_PREFIX = "iiko network error calling "
 
 
 class HistoryLine(BaseModel):
@@ -458,24 +461,35 @@ async def _local_cancelled(
     moment: datetime,
     seen: set[UUID],
 ) -> list[HistoryOrder]:
-    """Cancelled online orders of this guest that iiko never stored."""
+    """Cancelled online orders iiko never stored, and local failed creates."""
     found = await session.scalars(
         select(Order).where(
             Order.user_id == user_id,
-            Order.payment == Payment.ONLINE,
-            Order.guest_status == _CANCELLED,
-            or_(Order.correlation_id.is_(None), Order.correlation_id == ""),
+            or_(
+                and_(
+                    Order.payment == Payment.ONLINE,
+                    Order.guest_status == _CANCELLED,
+                    or_(Order.correlation_id.is_(None), Order.correlation_id == ""),
+                ),
+                Order.submit_state == SubmitState.FAILED,
+            ),
         )
     )
     rows: list[HistoryOrder] = []
     for order in found.all():
         if order.id in seen:
             continue
-        if order.user_id != user_id or order.payment != Payment.ONLINE:
+        if order.user_id != user_id:
             continue
-        if order.guest_status != _CANCELLED or not _empty_correlation(order.correlation_id):
+        failed = order.submit_state == SubmitState.FAILED
+        cancelled_online = (
+            order.payment == Payment.ONLINE
+            and order.guest_status == _CANCELLED
+            and _empty_correlation(order.correlation_id)
+        )
+        if not failed and not cancelled_online:
             continue
-        if _unpaid_inside_window(order, moment):
+        if not failed and _unpaid_inside_window(order, moment):
             continue
         if not _in_archive_window(order.created_at, moment):
             continue
@@ -509,6 +523,28 @@ def _app_cache(request: Request) -> IikoCache | None:
     return None
 
 
+def _is_network_error(exc: IikoError) -> bool:
+    return exc.status == 502 and exc.message.startswith(_NETWORK_ERROR_PREFIX)
+
+
+async def _post_read(
+    client: Any,
+    token: str,
+    settings: Any,
+    path: str,
+    body: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """POST a history read. One network failure is retried once."""
+    from app.iiko.transport import post
+
+    try:
+        return await post(client, token, settings, path, body)
+    except IikoError as exc:
+        if not _is_network_error(exc):
+            raise
+        return await post(client, token, settings, path, body)
+
+
 async def _load_organizations(
     client: Any,
     token: str,
@@ -516,10 +552,11 @@ async def _load_organizations(
     cache: IikoCache | None,
 ) -> dict[str, Any]:
     """Raw organizations payload. Cached when ``cache`` is set."""
-    from app.iiko.transport import post
 
     async def loader() -> dict[str, Any]:
-        return await post(client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY)
+        return await _post_read(
+            client, token, settings, _ORGANIZATIONS, _ORGANIZATIONS_BODY
+        )
 
     if cache is None:
         return await loader()
@@ -537,12 +574,11 @@ async def _history(
 ) -> OrderHistory:
     """Resolve the place, then read this phone's archive and local cancels."""
     from app.iiko.catalog import _select_organization
-    from app.iiko.transport import post
 
     moment = moscow_now()
     organizations = await _load_organizations(client, token, settings, cache)
     organization_id = _select_organization(organizations, token, settings)
-    payload = await post(
+    payload = await _post_read(
         client,
         token,
         settings,

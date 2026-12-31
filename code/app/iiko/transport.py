@@ -11,6 +11,7 @@ settings are removed from error text.
 """
 
 import json
+import logging
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -19,6 +20,8 @@ import httpx
 
 from app.config import Settings
 from app.iiko.errors import IikoError
+
+_LOG = logging.getLogger(__name__)
 
 
 def scrub(message: str, token: str, settings: Settings) -> str:
@@ -55,11 +58,17 @@ async def post(
         else:
             headers["Content-Type"] = "application/json"
             response = await client.post(url, headers=headers, json=body)
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
+        _LOG.warning(
+            "iiko network error calling %s: %s: %s",
+            path,
+            type(exc).__name__,
+            scrub(str(exc), token, settings),
+        )
         raise IikoError(
             scrub(f"iiko network error calling {path}", token, settings),
             status=502,
-        )
+        ) from None
 
     payload = _parse_json(response)
     if response.status_code != 200:

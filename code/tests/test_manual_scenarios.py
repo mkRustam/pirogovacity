@@ -192,7 +192,17 @@ class DeliveryCashScenario(unittest.IsolatedAsyncioTestCase):
                 json={
                     "payment": "on_receipt",
                     "fulfillment": "delivery",
-                    "address_id": address_id,
+                    "address": {
+                        "title": "Пирогова 4",
+                        "street": "улица Пирогова",
+                        "house": "4",
+                        "apartment": "1",
+                        "entrance": "1",
+                        "floor": "2",
+                        "intercom": "1",
+                        "latitude": 42.9722222,
+                        "longitude": 47.5063219,
+                    },
                     "items": [cake_item(size_id=None)],
                     "comment": "e2e delivery on_receipt",
                     "time": "asap",
@@ -339,7 +349,6 @@ class DeliveryOnlineScenario(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertNotIn("address_id", saved.json())
-            address_id = saved.json()["id"]
 
             order_key = uuid.uuid4()
             created = await api.post(
@@ -347,7 +356,13 @@ class DeliveryOnlineScenario(unittest.IsolatedAsyncioTestCase):
                 json={
                     "payment": "online",
                     "fulfillment": "delivery",
-                    "address_id": address_id,
+                    "address": {
+                        "title": "Пирогова 8",
+                        "street": "улица Пирогова",
+                        "house": "8",
+                        "latitude": 42.9720885,
+                        "longitude": 47.5065288,
+                    },
                     "items": [cake_item()],
                     "time": "asap",
                 },
@@ -532,23 +547,25 @@ class FarAddressScenario(unittest.IsolatedAsyncioTestCase):
                 headers=stand.bearer(token),
             )
             self.assertEqual(saved.status_code, 200, saved.text)
-            address_id = saved.json()["id"]
-            missing_address_id = uuid.uuid4()
-            self.assertNotEqual(str(missing_address_id), address_id)
             order_key = uuid.uuid4()
             created = await api.post(
                 "/me/orders",
                 json={
                     "payment": "on_receipt",
                     "fulfillment": "delivery",
-                    "address_id": str(missing_address_id),
+                    "address": {
+                        "street": "улица Коркмасова",
+                        "house": "24",
+                        "latitude": 42.9804954,
+                        "longitude": 47.5004094,
+                    },
                     "items": [cake_item(size_id=None)],
                     "time": "asap",
                 },
                 headers=stand.order_headers(token, order_key),
             )
-            self.assertEqual(created.status_code, 404, created.text)
-            self.assertEqual(created.json()["detail"], "address not found")
+            self.assertEqual(created.status_code, 422, created.text)
+            self.assertEqual(created.json()["detail"], "address is outside the delivery zone")
 
             shamil = await api.post(
                 "/place/delivery",

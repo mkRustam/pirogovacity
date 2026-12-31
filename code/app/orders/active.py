@@ -1,8 +1,9 @@
 """Guest orders that are still open, and one guest order.
 
 ``GET /me/orders/active`` lists this guest's local unfinished orders,
-including unpaid online rows that have not been cancelled. ``GET
-/me/orders/{order_id}`` reads one order.
+including unpaid online rows that have not been cancelled. Failed and
+cancelled rows stay out of that list. ``GET /me/orders/{order_id}``
+reads one order.
 
 Paths are in the local iikoCloud OpenAPI snapshot
 ``docs/development/server/iiko/openapi/iiko-cloud-api.yaml``:
@@ -155,8 +156,8 @@ def _stamp(moment: datetime) -> str:
 
 
 def _unfinished(order: Order) -> bool:
-    """True when the order is not completed and not cancelled."""
-    if order.submit_state == SubmitState.CANCELLED:
+    """True when the order is not completed, cancelled, or failed."""
+    if order.submit_state in (SubmitState.CANCELLED, SubmitState.FAILED):
         return False
     return order.guest_status not in (DONE, CANCELLED)
 
@@ -181,12 +182,19 @@ def _invalid(path: str) -> IikoError:
     return IikoError(f"iiko response from {path} is invalid", status=502)
 
 
+def _guest_label(order: Order) -> str | None:
+    """Guest label. A failed iiko create uses the cancelled label."""
+    if order.submit_state == SubmitState.FAILED:
+        return CANCELLED
+    return order.guest_status
+
+
 def _view(order: Order, items: list[OrderItem]) -> ActiveOrderView:
     fee = order.delivery_fee
     extra = fee if fee is not None else Decimal("0.00")
     return ActiveOrderView(
         id=order.id,
-        guest_status=order.guest_status,
+        guest_status=_guest_label(order),
         fulfillment=order.fulfillment,
         submit_state=order.submit_state,
         address=_address(order),
@@ -359,8 +367,8 @@ def _has_correlation(order: Order) -> bool:
 
 
 def _reads_locally(order: Order) -> bool:
-    """Cancelled rows and unpaid online rows never go to iiko."""
-    if order.submit_state == SubmitState.CANCELLED:
+    """Cancelled, failed, and unpaid online rows never go to iiko."""
+    if order.submit_state in (SubmitState.CANCELLED, SubmitState.FAILED):
         return True
     return order.payment == Payment.ONLINE and not _has_correlation(order)
 
@@ -385,6 +393,7 @@ async def _fail_creation(request: Request, session: AsyncSession, order: Order) 
         )
         return
     order.submit_state = SubmitState.FAILED
+    order.guest_status = CANCELLED
     await session.commit()
 
 

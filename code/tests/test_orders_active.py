@@ -443,19 +443,20 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(body["submit_state"], "failed")
-        self.assertIsNone(body["guest_status"])
+        self.assertEqual(body["guest_status"], "Отменён")
         self.assertEqual(api.iiko.paths().count(_COMMAND), 1)
         self.assertNotIn(_BY_ID, api.iiko.paths())
         self._assert_no_forbidden(api)
         saved = api.store.orders[order.id]
         self.assertEqual(saved.submit_state, "failed")
-        self.assertIsNone(saved.guest_status)
+        self.assertEqual(saved.guest_status, "Отменён")
         self.assertIsNone(saved.iiko_status)
         self.assertEqual(api.store.commits, 1)
         calls = len(api.iiko.calls)
         again = await api.get(order.id, user)
         self.assertEqual(again.status_code, 200, again.text)
         self.assertEqual(again.json()["submit_state"], "failed")
+        self.assertEqual(again.json()["guest_status"], "Отменён")
         self.assertEqual(len(api.iiko.calls), calls)
 
     async def test_in_progress_stays_pending_until_a_later_get(self) -> None:
@@ -812,6 +813,12 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
             correlation_id=None,
             created_at=datetime(2026, 12, 16, 11, 0, tzinfo=timezone.utc),
         )
+        api.add_order(
+            user,
+            submit_state="failed",
+            guest_status=None,
+            created_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc),
+        )
         api.add_order(other, submit_state="pending")
         response = await api.list_active(user)
         self.assertEqual(response.status_code, 200, response.text)
@@ -886,8 +893,9 @@ class ActiveOrderTests(unittest.IsolatedAsyncioTestCase):
         body = response.json()
         self.assertEqual(body["id"], str(order.id))
         self.assertEqual(body["submit_state"], "failed")
-        self.assertIsNone(body["guest_status"])
+        self.assertEqual(body["guest_status"], "Отменён")
         self.assertEqual(api.store.orders[order.id].submit_state, "failed")
+        self.assertEqual(api.store.orders[order.id].guest_status, "Отменён")
         self.assertEqual(api.iiko.paths().count(_COMMAND), 1)
         self.assertEqual(api.iiko.paths().count(_BY_ID), 1)
         self._assert_no_forbidden(api)

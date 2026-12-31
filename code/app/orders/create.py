@@ -37,8 +37,8 @@ from app.iiko.cache import (
     TTL_DICTIONARY_SECONDS,
     IikoCache,
 )
-from app.me.addresses import delivery_line1, iiko_address_error
-from app.models import Address, Order, OrderItem, Payment, SubmitState, User
+from app.me.addresses import AddressIn, delivery_line1, iiko_address_error
+from app.models import Order, OrderItem, Payment, SubmitState, User
 
 router = APIRouter(prefix="/me/orders", tags=["orders"])
 
@@ -53,8 +53,9 @@ _CLOSED = "place is closed"
 _SLOT = "slot is empty"
 _STOPPED = "item is in the stop list"
 _OUTSIDE = "address is outside the delivery zone"
-_MISSING = "address not found"
 _ORDER_MISSING = "order not found"
+_ADDRESS_REQUIRED = "address is required"
+_PICKUP_ADDRESS = "pickup does not use address"
 _KEY = "Idempotency-Key must be a uuid"
 _MENU = "item is not in the menu"
 _PRICE = "item price is missing"
@@ -103,7 +104,7 @@ class CreateOrder(BaseModel):
 
     payment: str
     fulfillment: str
-    address_id: UUID | None = None
+    address: AddressIn | None = None
     items: list[OrderLineIn] = Field(min_length=1)
     comment: str | None = None
     time: str
@@ -141,8 +142,10 @@ class CreateOrder(BaseModel):
 
     @model_validator(mode="after")
     def _delivery_needs_address(self) -> "CreateOrder":
-        if self.fulfillment == "delivery" and self.address_id is None:
-            raise ValueError("address_id is required")
+        if self.fulfillment == "delivery" and self.address is None:
+            raise ValueError(_ADDRESS_REQUIRED)
+        if self.fulfillment == "pickup" and self.address is not None:
+            raise ValueError(_PICKUP_ADDRESS)
         return self
 
 
@@ -343,7 +346,7 @@ def _text(value: str | None) -> str | None:
     return stripped or None
 
 
-def _delivery_point(address: Address) -> dict[str, object]:
+def _delivery_point(address: AddressIn) -> dict[str, object]:
     """Same pin the guest sent, plus the street address iiko create requires."""
     fields: dict[str, object] = {
         "type": "city",
@@ -375,7 +378,7 @@ def _create_request(
     order_id: UUID,
     user: User,
     body: CreateOrder,
-    address: Address | None,
+    address: AddressIn | None,
     lines: tuple[_Line, ...],
 ) -> dict[str, object]:
     """Body of ``POST /api/1/deliveries/create``. Payment is omitted."""
@@ -397,7 +400,7 @@ def _create_request(
     return {"organizationId": organization_id, "order": order}
 
 
-def _copy(address: Address | None, name: str) -> str | None:
+def _copy(address: AddressIn | None, name: str) -> str | None:
     if address is None:
         return None
     return getattr(address, name)
@@ -445,7 +448,7 @@ async def _check(
     settings: Any,
     *,
     body: CreateOrder,
-    address: Address | None,
+    address: AddressIn | None,
     cache: IikoCache | None = None,
 ) -> _Checked | _Rejection:
     """Open place, slot, stop-list, price, and zone. Does not create in iiko."""
@@ -499,7 +502,7 @@ async def _place(
     *,
     user: User,
     body: CreateOrder,
-    address: Address | None,
+    address: AddressIn | None,
     order_id: UUID,
     cache: IikoCache | None = None,
 ) -> _Placed | _Rejection:
@@ -555,13 +558,10 @@ async def create_order(
             return await _online_existing(request, session, existing)
         return OrderCreated(id=existing.id)
 
-    address = None
+    address = body.address
     if body.fulfillment == "delivery":
-        if body.address_id is None:
-            raise HTTPException(status_code=422, detail="address_id is required")
-        address = await session.get(Address, body.address_id)
-        if address is None or address.user_id != user.id:
-            raise HTTPException(status_code=404, detail=_MISSING)
+        if address is None:
+            raise HTTPException(status_code=422, detail=_ADDRESS_REQUIRED)
         problem = iiko_address_error(
             address.street,
             address.house,
@@ -691,7 +691,7 @@ async def _create_online(
     *,
     user: User,
     body: CreateOrder,
-    address: Address | None,
+    address: AddressIn | None,
     order_id: UUID,
     settings: Any,
     client: Any,

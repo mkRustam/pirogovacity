@@ -77,6 +77,7 @@ class _Iiko:
     def __init__(self, orders: list[dict], unauthorized: str | None = None) -> None:
         self.orders = orders
         self.unauthorized = unauthorized
+        self.history_network_failures = 0
         self.calls: list[tuple[str, dict | None]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -87,6 +88,9 @@ class _Iiko:
                 401,
                 json={"errorDescription": "unauthorized", "correlationId": "corr-401"},
             )
+        if request.url.path == _HISTORY and self.history_network_failures > 0:
+            self.history_network_failures -= 1
+            raise httpx.ConnectError("down")
         if request.url.path == _ORGANIZATIONS:
             return httpx.Response(
                 200,
@@ -149,12 +153,35 @@ class MemorySession:
             if user_ids:
                 rows = [row for row in rows if row.user_id == user_ids[0]]
             payments = [value for key, value in params.items() if "payment" in key]
-            if payments:
-                wanted = payments[0].value if hasattr(payments[0], "value") else payments[0]
-                rows = [row for row in rows if row.payment == wanted]
             statuses = [value for key, value in params.items() if "guest_status" in key]
-            if statuses:
-                rows = [row for row in rows if row.guest_status == statuses[0]]
+            submit_states = [value for key, value in params.items() if "submit_state" in key]
+            if submit_states:
+                wanted_state = (
+                    submit_states[0].value
+                    if hasattr(submit_states[0], "value")
+                    else submit_states[0]
+                )
+                wanted_payment = None
+                if payments:
+                    wanted_payment = (
+                        payments[0].value if hasattr(payments[0], "value") else payments[0]
+                    )
+                wanted_status = statuses[0] if statuses else None
+                rows = [
+                    row
+                    for row in rows
+                    if row.submit_state == wanted_state
+                    or (
+                        (wanted_payment is None or row.payment == wanted_payment)
+                        and (wanted_status is None or row.guest_status == wanted_status)
+                    )
+                ]
+            else:
+                if payments:
+                    wanted = payments[0].value if hasattr(payments[0], "value") else payments[0]
+                    rows = [row for row in rows if row.payment == wanted]
+                if statuses:
+                    rows = [row for row in rows if row.guest_status == statuses[0]]
             return _Rows(rows)
         if entity is OrderItem:
             order_ids = [value for key, value in params.items() if "order_id" in key]
@@ -546,6 +573,29 @@ class OrderHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["orders"][0]["status"], "Отменён")
 
+    async def test_history_network_error_is_retried_once(self) -> None:
+        api = _Api([])
+        api.iiko.history_network_failures = 1
+        guest = api.add_user(PHONE)
+        response = await api.get(guest)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"orders": []})
+        self.assertEqual(api.iiko.paths().count(_HISTORY), 2)
+
+    async def test_history_network_error_twice_is_502(self) -> None:
+        api = _Api([])
+        api.iiko.history_network_failures = 2
+        guest = api.add_user(PHONE)
+        response = await api.get(guest)
+
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(
+            response.json()["message"],
+            "iiko network error calling /api/1/deliveries/history/by_delivery_date_and_phone",
+        )
+        self.assertEqual(api.iiko.paths().count(_HISTORY), 2)
+
     async def test_rejected_token_is_retried_once(self) -> None:
         api = _Api([_order(1)], auth=_Auth("token-old"))
         guest = api.add_user(PHONE)
@@ -562,6 +612,26 @@ class OrderHistoryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 401)
         self.assertEqual(api.iiko.paths(), [])
+
+    async def test_failed_local_order_is_cancelled_in_history(self) -> None:
+        api = _Api([])
+        guest = api.add_user(PHONE)
+        saved = api.add_saved_order(
+            guest,
+            payment="on_receipt",
+            guest_status=None,
+            submit_state="failed",
+            correlation_id=CORR,
+        )
+        response = await api.get(guest)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        rows = response.json()["orders"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], str(saved.id))
+        self.assertEqual(rows[0]["status"], "Отменён")
+        self.assertIsNone(rows[0]["number"])
+        self._assert_archive_request(api, PHONE)
 
     async def test_cancelled_unpaid_online_is_in_history(self) -> None:
         api = _Api([])

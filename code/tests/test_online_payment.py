@@ -1049,11 +1049,21 @@ def _pickup_body(payment: str) -> dict[str, object]:
     }
 
 
-def _delivery_body(payment: str, address_id: uuid.UUID) -> dict[str, object]:
+def _delivery_body(payment: str) -> dict[str, object]:
     return {
         "payment": payment,
         "fulfillment": "delivery",
-        "address_id": str(address_id),
+        "address": {
+            "title": "Дом",
+            "street": "ул. Гамидова",
+            "house": "7",
+            "apartment": "12",
+            "entrance": "2",
+            "floor": "3",
+            "intercom": "12K",
+            "latitude": 42.98,
+            "longitude": 47.50,
+        },
         "items": [{"service_id": "menu-ext", "product_id": DISH, "size_id": SIZE, "quantity": 1}],
         "time": "asap",
     }
@@ -1347,10 +1357,9 @@ class PaymentSumTests(unittest.IsolatedAsyncioTestCase):
     async def test_сумма_юkassa_delivery_совпадает_с_блюдами_и_доставкой(self) -> None:
         api = _CreateApi()
         user = api.add_user()
-        address = api.add_address(user)
         key = uuid.uuid4()
         response = await api.request(
-            _delivery_body("online", address.id),
+            _delivery_body("online"),
             api.headers(user, key),
         )
         self.assertEqual(response.status_code, 200, response.text)

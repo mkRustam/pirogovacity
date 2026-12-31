@@ -456,11 +456,27 @@ def _pickup(**overrides: object) -> dict[str, object]:
     return body
 
 
-def _delivery(address_id: uuid.UUID, **overrides: object) -> dict[str, object]:
+def _delivery_address(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "title": "Дом",
+        "street": "ул. Гамидова",
+        "house": "7",
+        "apartment": "12",
+        "entrance": "2",
+        "floor": "3",
+        "intercom": "12K",
+        "latitude": 42.98,
+        "longitude": 47.50,
+    }
+    body.update(overrides)
+    return body
+
+
+def _delivery(**overrides: object) -> dict[str, object]:
     body: dict[str, object] = {
         "payment": "on_receipt",
         "fulfillment": "delivery",
-        "address_id": str(address_id),
+        "address": _delivery_address(),
         "items": [_line(2)],
         "comment": "домофон не работает",
         "time": SLOT,
@@ -557,9 +573,9 @@ class OrderCreateTests(unittest.IsolatedAsyncioTestCase):
     async def test_delivery_copies_the_address_and_fee(self) -> None:
         api = _Api()
         user = api.add_user("+79990003344", name="Аня")
-        address = api.add_address(user)
+        api.add_address(user)
         key = uuid.uuid4()
-        response = await api.request(_delivery(address.id), api.headers(user, key))
+        response = await api.request(_delivery(), api.headers(user, key))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"id": str(key)})
         self._assert_no_forbidden(api)
@@ -620,11 +636,12 @@ class OrderCreateTests(unittest.IsolatedAsyncioTestCase):
     async def test_too_long_saved_address_is_422_and_does_not_call_iiko(self) -> None:
         api = _Api()
         user = api.add_user("+79990003344")
-        address = api.add_address(user)
-        address.apartment = "12345678901"
-        response = await api.request(_delivery(address.id), api.headers(user, uuid.uuid4()))
+        response = await api.request(
+            _delivery(address=_delivery_address(apartment="12345678901")),
+            api.headers(user, uuid.uuid4()),
+        )
         self.assertEqual(response.status_code, 422, response.text)
-        self.assertEqual(response.json()["detail"], "apartment is longer than 10 characters")
+        self.assertIn("apartment is longer than 10 characters", response.text)
         self.assertEqual(api.iiko.calls, [])
         self.assertEqual(api.store.orders, {})
         self.assertEqual(api.store.commits, 0)
@@ -754,8 +771,7 @@ class OrderCreateTests(unittest.IsolatedAsyncioTestCase):
     async def test_delivery_outside_the_zone_is_422_and_does_not_create(self) -> None:
         api = _Api(in_zone=False)
         user = api.add_user("+79990003344", name="Аня")
-        address = api.add_address(user)
-        response = await api.request(_delivery(address.id), api.headers(user, uuid.uuid4()))
+        response = await api.request(_delivery(), api.headers(user, uuid.uuid4()))
         self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(response.json()["detail"], "address is outside the delivery zone")
         self.assertNotIn(_CREATE, api.iiko.paths())
@@ -763,13 +779,28 @@ class OrderCreateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.store.orders, {})
         self.assertEqual(api.store.commits, 0)
 
-    async def test_missing_address_is_404_and_does_not_call_iiko(self) -> None:
+    async def test_missing_address_is_422_and_does_not_call_iiko(self) -> None:
         api = _Api()
         user = api.add_user("+79990003344")
-        response = await api.request(_delivery(uuid.uuid4()), api.headers(user, uuid.uuid4()))
-        self.assertEqual(response.status_code, 404, response.text)
+        body = _delivery()
+        del body["address"]
+        response = await api.request(body, api.headers(user, uuid.uuid4()))
+        self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(api.iiko.calls, [])
         self.assertEqual(api.store.orders, {})
+
+    async def test_delivery_does_not_need_a_saved_address(self) -> None:
+        api = _Api()
+        user = api.add_user("+79990003344", name="Аня")
+        key = uuid.uuid4()
+        response = await api.request(_delivery(), api.headers(user, key))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"id": str(key)})
+        saved = api.store.orders[key]
+        self.assertEqual(saved.street, "ул. Гамидова")
+        self.assertEqual(saved.house, "7")
+        self.assertEqual(saved.apartment, "12")
+        self.assertEqual(api.store.addresses, {})
 
     async def test_missing_token_is_401(self) -> None:
         api = _Api()

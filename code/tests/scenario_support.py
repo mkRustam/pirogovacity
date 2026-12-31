@@ -247,21 +247,36 @@ class MemorySession:
             if user_ids:
                 rows = [row for row in rows if row.user_id == user_ids[0]]
             payments = [value for key, value in params.items() if "payment" in key]
-            if payments:
-                wanted = payments[0].value if hasattr(payments[0], "value") else payments[0]
-                rows = [row for row in rows if row.payment == wanted]
             states = [value for key, value in params.items() if "submit_state" in key]
-            if states:
-                wanted_state = states[0].value if hasattr(states[0], "value") else states[0]
-                rows = [row for row in rows if row.submit_state == wanted_state]
             statuses = [value for key, value in params.items() if "guest_status" in key]
-            if statuses:
-                rows = [row for row in rows if row.guest_status == statuses[0]]
+            if states and payments and statuses:
+                wanted_state = states[0].value if hasattr(states[0], "value") else states[0]
+                wanted_payment = payments[0].value if hasattr(payments[0], "value") else payments[0]
+                wanted_status = statuses[0]
+                rows = [
+                    row
+                    for row in rows
+                    if row.submit_state == wanted_state
+                    or (
+                        row.payment == wanted_payment
+                        and row.guest_status == wanted_status
+                        and (row.correlation_id is None or row.correlation_id == "")
+                    )
+                ]
+            else:
+                if payments:
+                    wanted = payments[0].value if hasattr(payments[0], "value") else payments[0]
+                    rows = [row for row in rows if row.payment == wanted]
+                if states:
+                    wanted_state = states[0].value if hasattr(states[0], "value") else states[0]
+                    rows = [row for row in rows if row.submit_state == wanted_state]
+                if statuses:
+                    rows = [row for row in rows if row.guest_status == statuses[0]]
+                if "correlation_id IS NULL" in sql:
+                    rows = [row for row in rows if row.correlation_id is None]
             payment_ids = [value for key, value in params.items() if "yookassa_payment_id" in key]
             if payment_ids:
                 rows = [row for row in rows if row.yookassa_payment_id == payment_ids[0]]
-            if "correlation_id IS NULL" in sql:
-                rows = [row for row in rows if row.correlation_id is None]
             for row in rows:
                 self._remember(row)
             return rows

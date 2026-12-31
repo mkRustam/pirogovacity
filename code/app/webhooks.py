@@ -49,7 +49,7 @@ from app.iiko.catalog import (
 )
 from app.iiko.transport import post as iiko_post
 from app.models import Order, Payment, SubmitState
-from app.orders.status import guest_status
+from app.orders.status import CANCELLED, guest_status
 from app.push import notify_guest_status
 
 router = APIRouter(tags=["webhooks"])
@@ -128,6 +128,7 @@ async def _apply_update(
                     )
                     return
             order.submit_state = SubmitState.FAILED
+            order.guest_status = CANCELLED
             await session.commit()
         return
     if creation != "Success":
